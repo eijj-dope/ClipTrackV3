@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class Client extends Model
 {
-    protected $fillable = ['name', 'contact'];
+    protected $fillable = ['name', 'contact', 'email'];
 
     public function appointments()
     {

@@ -43,13 +43,13 @@ class DatabaseSeeder extends Seeder
 
         $c = [];
         foreach ([
-            ['Carlo Mendoza', '09171234567'],
-            ['Paolo Reyes', '09189876543'],
-            ['Joel Santos', '09201112233'],
-            ['Marco Dela Cruz', '09175554444'],
-            ['Ben Aquino', '09283334455'],
+            ['Carlo Mendoza', '09171234567', 'carlo.mendoza@example.com'],
+            ['Paolo Reyes', '09189876543', 'paolo.reyes@example.com'],
+            ['Joel Santos', '09201112233', 'joel.santos@example.com'],
+            ['Marco Dela Cruz', '09175554444', 'marco.delacruz@example.com'],
+            ['Ben Aquino', '09283334455', 'ben.aquino@example.com'],
         ] as $x) {
-            $c[] = Client::create(['name' => $x[0], 'contact' => $x[1]]);
+            $c[] = Client::create(['name' => $x[0], 'contact' => $x[1], 'email' => $x[2]]);
         }
 
         // [days from today, time, client, service, barber, status, source]

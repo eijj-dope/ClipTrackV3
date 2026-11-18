@@ -8,6 +8,7 @@ use App\Models\Client;
 use App\Models\Service;
 use App\Models\Staff;
 use App\Support\Availability;
+use App\Support\Notifier;
 use App\Support\Phone;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -31,6 +32,7 @@ class AppointmentController extends Controller
             'source' => $a->source,
             'clientName' => $a->client->name ?? '',
             'contact' => $a->client->contact ?? '',
+            'email' => $a->client->email ?? '',
             'serviceName' => $a->service->name ?? '',
             'price' => (float) ($a->service->price ?? 0),
             'duration' => (int) ($a->service->duration_min ?? 0),
@@ -53,7 +55,7 @@ class AppointmentController extends Controller
             ->when($q !== '', function ($qb) use ($q, $digits) {
                 $qb->whereHas('client', function ($c) use ($q, $digits) {
                     $c->where(function ($w) use ($q, $digits) {
-                        $w->where('name', 'like', '%' . $q . '%');
+                        $w->where('name', 'like', '%' . $q . '%')->orWhere('email', 'like', '%' . $q . '%');
                         if ($digits !== '') {
                             $w->orWhere('contact', 'like', '%' . $digits . '%');
                         }
@@ -163,8 +165,11 @@ class AppointmentController extends Controller
                 $client = Client::whereRaw('LOWER(name) = ?', [mb_strtolower($d['name'])])->first();
             }
             $returning = (bool) $client;
+            $email = trim((string) ($d['email'] ?? ''));
             if (!$client) {
-                $client = Client::create(['name' => $d['name'], 'contact' => $phone !== '' ? $phone : null]);
+                $client = Client::create(['name' => $d['name'], 'contact' => $phone !== '' ? $phone : null, 'email' => $email !== '' ? $email : null]);
+            } elseif ($email !== '' && $client->email !== $email) {
+                $client->update(['email' => $email]); // keep the newest email on the profile
             }
             $prev = $client->appointments()->where('status', 'completed')->count();
 
@@ -181,6 +186,7 @@ class AppointmentController extends Controller
             return ['data' => [
                 'id' => $a->id,
                 'clientName' => $client->name,
+                'email' => $client->email,
                 'returning' => $returning,
                 'prevVisits' => $prev,
                 'serviceId' => $service->id,
@@ -199,6 +205,7 @@ class AppointmentController extends Controller
         $v = Validator::make($request->all(), [
             'name' => 'required|string|min:2|max:100',
             'contact' => 'required|string|max:30',
+            'email' => 'required|email|max:120',
             'serviceId' => 'required|integer',
             'staffId' => 'required|integer',
             'date' => 'required|date_format:Y-m-d',
@@ -219,6 +226,7 @@ class AppointmentController extends Controller
         $r = $this->make([
             'name' => trim($request->name),
             'contact' => $request->contact,
+            'email' => $request->email,
             'serviceId' => $request->serviceId,
             'staffId' => $request->staffId,
             'date' => $date,
@@ -231,6 +239,9 @@ class AppointmentController extends Controller
         }
         $d = $r['data'];
         AuditLog::record('Public booking form', 'New online booking: Appointment #' . $d['id'] . ' for ' . $d['clientName'] . ($d['returning'] ? ' (returning client)' : ' (new client)'));
+        if ($appt = Appointment::find($d['id'])) {
+            Notifier::send($appt, 'received'); // text + email: "we got your request"
+        }
         return response()->json($d, 201);
     }
 
@@ -240,6 +251,7 @@ class AppointmentController extends Controller
         $v = Validator::make($request->all(), [
             'name' => 'required|string|min:2|max:100',
             'contact' => 'nullable|string|max:30',
+            'email' => 'nullable|email|max:120',
             'serviceId' => 'required|integer',
             'staffId' => 'required|integer',
             'date' => 'required|date_format:Y-m-d',
@@ -256,6 +268,7 @@ class AppointmentController extends Controller
         $r = $this->make([
             'name' => trim($request->name),
             'contact' => (string) $request->contact,
+            'email' => (string) $request->email,
             'serviceId' => $request->serviceId,
             'staffId' => $request->staffId,
             'date' => $request->date,
@@ -286,7 +299,14 @@ class AppointmentController extends Controller
         $a->update(['status' => $request->status]);
         $who = Auth::user()->full_name;
         AuditLog::record($who, $who . ' marked Appointment #' . $a->id . ' as ' . $request->status);
-        return response()->json(['ok' => true, 'status' => $a->status]);
+        if (in_array($request->status, ['confirmed', 'cancelled'], true)) {
+            Notifier::send($a, $request->status); // tell the client
+        }
+        $extra = [];
+        if ($request->status === 'completed') {
+            $extra['feedback'] = \App\Models\FeedbackRequest::requestFor($a); // email the client a feedback link
+        }
+        return response()->json(['ok' => true, 'status' => $a->status] + $extra);
     }
 
     // Staff and admin: move an appointment to a new date and time (same barber, same service).
@@ -324,6 +344,7 @@ class AppointmentController extends Controller
         $a = $result['a'];
         $who = Auth::user()->full_name;
         AuditLog::record($who, $who . ' rescheduled Appointment #' . $a->id . ' to ' . Carbon::parse($request->date . ' ' . $request->time)->format('D, M j, g:i A'));
+        Notifier::send($a->refresh(), 'rescheduled');
         return response()->json(['ok' => true]);
     }
 }

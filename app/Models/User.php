@@ -16,6 +16,11 @@ class User extends Authenticatable
         return ['password' => 'hashed'];
     }
 
+    public function biometric()
+    {
+        return $this->hasOne(BiometricProfile::class);
+    }
+
     public function isAdmin(): bool
     {
         return $this->role === 'admin';

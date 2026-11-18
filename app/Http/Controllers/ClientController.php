@@ -19,7 +19,7 @@ class ClientController extends Controller
         $clients = Client::query()
             ->when($q !== '', function ($qb) use ($q, $digits) {
                 $qb->where(function ($w) use ($q, $digits) {
-                    $w->where('name', 'like', '%' . $q . '%');
+                    $w->where('name', 'like', '%' . $q . '%')->orWhere('email', 'like', '%' . $q . '%');
                     if ($digits !== '') {
                         $w->orWhere('contact', 'like', '%' . $digits . '%');
                     }
@@ -42,6 +42,7 @@ class ClientController extends Controller
             'id' => $c->id,
             'name' => $c->name,
             'contact' => $c->contact,
+            'email' => $c->email,
             'visits' => (int) $c->visits,
             'lastVisit' => $c->last_visit,
             'favorites' => $counts->get($c->id, collect())
@@ -71,6 +72,6 @@ class ClientController extends Controller
                 'price' => (float) ($a->service->price ?? 0),
             ])->values();
 
-        return response()->json(['client' => ['id' => $client->id, 'name' => $client->name, 'contact' => $client->contact], 'visits' => $rows]);
+        return response()->json(['client' => ['id' => $client->id, 'name' => $client->name, 'contact' => $client->contact, 'email' => $client->email], 'visits' => $rows]);
     }
 }

@@ -40,6 +40,7 @@ const api = {
           : (data && (data.error || data.message)) || 'Request failed'
       );
       err.status = res.status;
+      err.data = data; // extra details from the server, e.g. { restart: true } during the face/ID login
       throw err;
     }
 
