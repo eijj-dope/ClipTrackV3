@@ -71,7 +71,7 @@ class AppointmentController extends Controller
         return response()->json($rows->map(fn ($a) => $this->row($a))->values());
     }
 
-    // Public: open start times.  /api/slots?serviceId=1&date=2026-10-12&staffId=any
+    // Public: open start times.  /api/slots?serviceId=1&date=2026-10-12
     public function slots(Request $request)
     {
         $v = Validator::make($request->query(), [
@@ -85,15 +85,11 @@ class AppointmentController extends Controller
         if ($date < Carbon::today()->toDateString()) {
             return response()->json([]);
         }
-        $staffId = $request->query('staffId', 'any');
-        if ($staffId !== 'any' && !ctype_digit((string) $staffId)) {
-            $staffId = 'any';
-        }
         // Only logged-in staff may see past times (for walk-ins).
         $allowPast = Auth::check() && $request->boolean('allowPast');
         $ignoreId = Auth::check() && $request->query('ignoreId') ? (int) $request->query('ignoreId') : null;
 
-        return response()->json(Availability::slots((int) $request->query('serviceId'), $date, $staffId, $allowPast, $ignoreId));
+        return response()->json(Availability::slots((int) $request->query('serviceId'), $date, $allowPast, $ignoreId));
     }
 
     // Public: the earliest open slot in the next 8 days (shown on the landing page).
@@ -104,9 +100,9 @@ class AppointmentController extends Controller
             $date = Carbon::today()->addDays($i)->toDateString();
             $best = null;
             foreach ($services as $s) {
-                $slots = Availability::slots($s->id, $date, 'any');
+                $slots = Availability::slots($s->id, $date);
                 if (!empty($slots) && ($best === null || $slots[0]['time'] < $best['time'])) {
-                    $best = ['date' => $date, 'time' => $slots[0]['time'], 'staffId' => $slots[0]['staffId'], 'serviceId' => $s->id];
+                    $best = ['date' => $date, 'time' => $slots[0]['time'], 'serviceId' => $s->id];
                 }
             }
             if ($best !== null) {
@@ -118,8 +114,9 @@ class AppointmentController extends Controller
 
     /**
      * Shared by the public form and walk-ins:
-     * checks the service, the barber, working hours, and double booking, matches or creates the client, saves.
-     * The barber's row is locked during the save so two people cannot take the same slot at the same moment.
+     * checks the service, picks a barber AT RANDOM among the barbers who can take it (not absent, not on a day off,
+     * no appointment at that time), matches or creates the client, saves.
+     * Each candidate barber's row is locked during the save so two people cannot take the same slot at the same moment.
      */
     private function make(array $d, string $source, string $status, bool $allowPast): array
     {
@@ -129,31 +126,14 @@ class AppointmentController extends Controller
                 return ['error' => 'That service is not available.', 'code' => 422];
             }
             $duration = (int) $service->duration_min;
-
-            $staff = Staff::where('active', true)->lockForUpdate()->find($d['staffId']);
-            if (!$staff) {
-                return ['error' => 'That barber is not available.', 'code' => 422];
-            }
-
             $start = Availability::toMin($d['time']);
 
             if (!$allowPast && $d['date'] === Carbon::today()->toDateString() && $start <= Carbon::now()->hour * 60 + Carbon::now()->minute) {
                 return ['error' => 'That time has already passed. Please pick a later time.', 'code' => 422];
             }
 
-            $ok = $staff->services()->where('services.id', $service->id)->exists()
-                && Availability::withinHours($staff, $d['date'], $start, $duration)
-                && Availability::isFree($staff->id, $d['date'], $start, $duration);
-
-            // "Any available barber": if the first choice just got taken, try another barber at the same time.
-            if (!$ok && !empty($d['anyStaff'])) {
-                $alt = collect(Availability::slots($service->id, $d['date'], 'any', $allowPast))->firstWhere('time', $d['time']);
-                if ($alt) {
-                    $staff = Staff::lockForUpdate()->find($alt['staffId']);
-                    $ok = $staff && Availability::isFree($staff->id, $d['date'], $start, $duration);
-                }
-            }
-            if (!$ok) {
+            $staff = Availability::pickBarber($service->id, $d['date'], $start, $duration);
+            if (!$staff) {
                 return ['error' => 'That time was just taken. Please pick another time.', 'code' => 409];
             }
 
@@ -207,10 +187,8 @@ class AppointmentController extends Controller
             'contact' => 'required|string|max:30',
             'email' => 'required|email|max:120',
             'serviceId' => 'required|integer',
-            'staffId' => 'required|integer',
             'date' => 'required|date_format:Y-m-d',
             'time' => 'required|date_format:H:i',
-            'anyStaff' => 'boolean',
         ]);
         if ($v->fails()) {
             return $this->fail($v->errors()->first(), 422);
@@ -228,10 +206,8 @@ class AppointmentController extends Controller
             'contact' => $request->contact,
             'email' => $request->email,
             'serviceId' => $request->serviceId,
-            'staffId' => $request->staffId,
             'date' => $date,
             'time' => $request->time,
-            'anyStaff' => $request->boolean('anyStaff'),
         ], 'online', 'pending', false);
 
         if (isset($r['error'])) {
@@ -253,10 +229,8 @@ class AppointmentController extends Controller
             'contact' => 'nullable|string|max:30',
             'email' => 'nullable|email|max:120',
             'serviceId' => 'required|integer',
-            'staffId' => 'required|integer',
             'date' => 'required|date_format:Y-m-d',
             'time' => 'required|date_format:H:i',
-            'anyStaff' => 'boolean',
         ]);
         if ($v->fails()) {
             return $this->fail($v->errors()->first(), 422);
@@ -270,10 +244,8 @@ class AppointmentController extends Controller
             'contact' => (string) $request->contact,
             'email' => (string) $request->email,
             'serviceId' => $request->serviceId,
-            'staffId' => $request->staffId,
             'date' => $request->date,
             'time' => $request->time,
-            'anyStaff' => $request->boolean('anyStaff'),
         ], 'walk-in', 'confirmed', true);
 
         if (isset($r['error'])) {
@@ -309,7 +281,8 @@ class AppointmentController extends Controller
         return response()->json(['ok' => true, 'status' => $a->status] + $extra);
     }
 
-    // Staff and admin: move an appointment to a new date and time (same barber, same service).
+    // Staff and admin: move an appointment to a new date and time (same service).
+    // The same barber is kept when they can take the new time; otherwise another available barber is picked at random.
     public function reschedule(Request $request, $id)
     {
         $v = Validator::make($request->all(), [
@@ -325,16 +298,14 @@ class AppointmentController extends Controller
             if (!$a) {
                 return ['error' => 'Appointment not found.', 'code' => 404];
             }
-            $staff = Staff::lockForUpdate()->find($a->staff_id);
             $duration = (int) $a->service->duration_min;
             $start = Availability::toMin($request->time);
 
-            if (!$staff
-                || !Availability::withinHours($staff, $request->date, $start, $duration)
-                || !Availability::isFree($staff->id, $request->date, $start, $duration, $a->id)) {
+            $staff = Availability::pickBarber($a->service_id, $request->date, $start, $duration, $a->id, (int) $a->staff_id);
+            if (!$staff) {
                 return ['error' => 'That time is not available. Pick another.', 'code' => 409];
             }
-            $a->update(['appt_date' => $request->date, 'appt_time' => $request->time]);
+            $a->update(['appt_date' => $request->date, 'appt_time' => $request->time, 'staff_id' => $staff->id]);
             return ['a' => $a];
         });
 

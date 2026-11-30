@@ -30,6 +30,7 @@ class NotificationController extends Controller
             'mode' => [
                 'sms' => config('clipshop.notify.sms') ? (string) config('clipshop.sms.driver', 'log') : 'off',
                 'email' => (string) config('mail.default', 'log'),
+                'smsEvents' => (string) config('clipshop.sms.events', 'all'),
             ],
             'items' => $items,
         ]);

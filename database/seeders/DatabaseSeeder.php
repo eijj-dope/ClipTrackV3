@@ -36,10 +36,11 @@ class DatabaseSeeder extends Seeder
         $migs->services()->sync([$sv[0]->id, $sv[1]->id, $sv[2]->id, $sv[3]->id]);
         $jun->services()->sync([$sv[0]->id, $sv[2]->id]);
 
-        // Passwords are hashed automatically (see the User model).
-        User::create(['username' => 'admin', 'password' => 'admin123', 'role' => 'admin', 'full_name' => 'Ramon (Owner)', 'staff_id' => $ramon->id]);
-        User::create(['username' => 'migs', 'password' => 'staff123', 'role' => 'staff', 'full_name' => 'Migs', 'staff_id' => $migs->id]);
-        User::create(['username' => 'jun', 'password' => 'staff123', 'role' => 'staff', 'full_name' => 'Jun', 'staff_id' => $jun->id]);
+        // Exactly two login accounts: one admin and one staff (a shared front-desk login).
+        // Passwords are hashed automatically (see the User model). Change them after the first login!
+        // Set ADMIN_EMAIL and STAFF_EMAIL in .env so "Forgot password?" can email a reset link.
+        User::create(['username' => 'admin', 'email' => env('ADMIN_EMAIL') ?: null, 'password' => 'admin123', 'role' => 'admin', 'full_name' => 'Ramon (Owner)', 'staff_id' => $ramon->id]);
+        User::create(['username' => 'staff', 'email' => env('STAFF_EMAIL') ?: null, 'password' => 'staff123', 'role' => 'staff', 'full_name' => 'Front Desk', 'staff_id' => null]);
 
         $c = [];
         foreach ([

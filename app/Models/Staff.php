@@ -15,6 +15,11 @@ class Staff extends Model
         return $this->belongsToMany(Service::class, 'staff_service');
     }
 
+    public function absences()
+    {
+        return $this->hasMany(StaffAbsence::class);
+    }
+
     public function appointments()
     {
         return $this->hasMany(Appointment::class);

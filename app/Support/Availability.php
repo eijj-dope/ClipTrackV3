@@ -5,6 +5,7 @@ namespace App\Support;
 use App\Models\Appointment;
 use App\Models\Service;
 use App\Models\Staff;
+use App\Models\StaffAbsence;
 use Carbon\Carbon;
 
 /**
@@ -58,37 +59,82 @@ class Availability
         return true;
     }
 
+    // Ids of barbers marked absent on this date.
+    public static function absentIds(string $date): array
+    {
+        return StaffAbsence::where('absent_date', $date)->pluck('staff_id')->map(fn ($i) => (int) $i)->all();
+    }
+
     /**
-     * Open start times (every 30 minutes) for a service on a date.
-     * $staffId is a barber id or 'any' (then the first free barber is assigned to each time).
-     * Returns [['time' => '10:00', 'staffId' => 2], ...]
+     * Can THIS barber take a booking at this time? All four rules in one place:
+     *   1. active and performs the service
+     *   2. not marked absent on that date
+     *   3. not on their day off, and the whole service fits inside their hours (withinHours)
+     *   4. no overlapping appointment at that time (isFree)
      */
-    public static function slots($serviceId, string $date, $staffId = 'any', bool $allowPast = false, ?int $ignoreId = null): array
+    public static function canTake(Staff $staff, int $serviceId, string $date, int $start, int $duration, ?int $ignoreId = null, ?array $absent = null): bool
+    {
+        if (!$staff->active) {
+            return false;
+        }
+        $absent = $absent ?? self::absentIds($date);
+        if (in_array((int) $staff->id, $absent, true)) {
+            return false;
+        }
+        if (!$staff->services()->where('services.id', $serviceId)->exists()) {
+            return false;
+        }
+        return self::withinHours($staff, $date, $start, $duration)
+            && self::isFree($staff->id, $date, $start, $duration, $ignoreId);
+    }
+
+    /**
+     * Picks a barber for a booking at random among everyone who can take it (see canTake).
+     * Call this INSIDE a database transaction: each candidate row is locked and re-checked, so two people
+     * cannot be given the same barber at the same moment.
+     * $preferId (used when rescheduling) is tried first, so a client keeps their barber when that barber is still free.
+     */
+    public static function pickBarber(int $serviceId, string $date, int $start, int $duration, ?int $ignoreId = null, ?int $preferId = null): ?Staff
+    {
+        $absent = self::absentIds($date);
+        $ids = Staff::where('active', true)->pluck('id')->shuffle()->values();   // random order
+        if ($preferId !== null) {
+            $ids = $ids->reject(fn ($i) => (int) $i === $preferId)->prepend($preferId)->values();
+        }
+        foreach ($ids as $id) {
+            $staff = Staff::lockForUpdate()->find($id);
+            if ($staff && self::canTake($staff, $serviceId, $date, $start, $duration, $ignoreId, $absent)) {
+                return $staff;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Open start times (every 30 minutes) for a service on a date: a time is listed when at least one barber can take it.
+     * Returns [['time' => '10:00'], ...]. The barber is chosen later, at random, when the booking is saved.
+     */
+    public static function slots($serviceId, string $date, bool $allowPast = false, ?int $ignoreId = null): array
     {
         $service = Service::where('active', true)->find($serviceId);
         if (!$service) {
             return [];
         }
         $duration = (int) $service->duration_min;
+        $absent = self::absentIds($date);
 
-        $query = Staff::with('services')->where('active', true)->orderBy('id');
-        if ($staffId !== 'any') {
-            $query->where('id', $staffId);
-        }
-        $pool = $query->get();
+        $pool = Staff::with('services')->where('active', true)->orderBy('id')->get()
+            ->filter(fn ($s) => !in_array((int) $s->id, $absent, true) && $s->services->contains('id', $service->id));
 
         $now = Carbon::now();
         $isToday = $date === $now->toDateString();
         $nowMin = $now->hour * 60 + $now->minute;
 
-        $out = [];
+        $open = [];
         foreach ($pool as $s) {
-            if (!$s->services->contains('id', $service->id)) {
-                continue;
-            }
             for ($m = self::toMin($s->work_start); $m + $duration <= self::toMin($s->work_end); $m += 30) {
                 $key = self::fromMin($m);
-                if (isset($out[$key])) {
+                if (isset($open[$key])) {
                     continue;
                 }
                 if ($isToday && !$allowPast && $m <= $nowMin) {
@@ -98,16 +144,12 @@ class Availability
                     continue;
                 }
                 if (self::isFree($s->id, $date, $m, $duration, $ignoreId)) {
-                    $out[$key] = $s->id;
+                    $open[$key] = true;
                 }
             }
         }
-        ksort($out);
+        ksort($open);
 
-        $list = [];
-        foreach ($out as $time => $sid) {
-            $list[] = ['time' => $time, 'staffId' => $sid];
-        }
-        return $list;
+        return array_map(fn ($t) => ['time' => $t], array_keys($open));
     }
 }

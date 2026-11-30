@@ -4,10 +4,10 @@ namespace App\Models;
 
 use Illuminate\Foundation\Auth\User as Authenticatable;
 
-// Staff and admin accounts only. Customers never log in.
+// The two login accounts: one admin and one staff. Customers never log in.
 class User extends Authenticatable
 {
-    protected $fillable = ['username', 'password', 'role', 'full_name', 'staff_id'];
+    protected $fillable = ['username', 'email', 'password', 'role', 'full_name', 'staff_id'];
 
     protected $hidden = ['password', 'remember_token'];
 

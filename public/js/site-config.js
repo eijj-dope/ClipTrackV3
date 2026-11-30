@@ -32,7 +32,7 @@ window.SITE = {
   mapLink: 'https://www.google.com/maps/dir/?api=1&destination=Cliptop+Barbers+Padre+Garcia',
 
   headline: 'Sharp cuts. Booked in a minute.',
-  intro: 'ClipTop Barbers is a neighborhood barbershop for classic cuts, fades, and beard trims. Choose your barber and time online, no account needed.',
+  intro: 'ClipTop Barbers is a neighborhood barbershop for classic cuts, fades, and beard trims. Choose your service and time online, no account needed.',
   address: 'Poblacion Padre Garcia, Batangas',
   phone: '0929 387 4165'
 };

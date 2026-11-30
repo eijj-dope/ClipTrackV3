@@ -20,6 +20,8 @@ use Illuminate\Support\Facades\Route;
 Route::get('/', fn () => view('app'));
 // The link in the "how did we do?" email opens the same page; the page then shows the feedback form
 Route::get('/feedback/{token}', fn () => view('app'))->where('token', '[A-Za-z0-9]{40}');
+// The link in the "forgot password" email opens the same page; the page then shows the new-password form
+Route::get('/reset-password/{token}', fn () => view('app'))->where('token', '[A-Za-z0-9]{40}');
 
 // Backend API.  To add a feature: make a controller, then add its routes below.
 Route::prefix('api')->group(function () {
@@ -44,6 +46,9 @@ Route::prefix('api')->group(function () {
     Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
     Route::post('/auth/face', [AuthController::class, 'faceVerify'])->middleware('throttle:30,1');
     Route::post('/auth/id', [AuthController::class, 'idVerify'])->middleware('throttle:30,1');
+    Route::post('/auth/forgot', [AuthController::class, 'forgot'])->middleware('throttle:5,1');
+    Route::get('/auth/reset/{token}', [AuthController::class, 'resetCheck'])->where('token', '[A-Za-z0-9]{40}')->middleware('throttle:20,1');
+    Route::post('/auth/reset', [AuthController::class, 'reset'])->middleware('throttle:10,1');
     Route::post('/auth/cancel', [AuthController::class, 'cancelPending']);
     Route::post('/auth/logout', [AuthController::class, 'logout']);
     Route::get('/auth/me', [AuthController::class, 'me']);
@@ -51,6 +56,7 @@ Route::prefix('api')->group(function () {
     // Staff and admin
     Route::middleware(RequireLogin::class)->group(function () {
         Route::post('/auth/password', [AuthController::class, 'changePassword']);
+        Route::post('/auth/email', [AuthController::class, 'changeEmail']);
         Route::get('/analytics', [AnalyticsController::class, 'summary']);
         Route::get('/analytics/export', [AnalyticsController::class, 'export']);
         Route::get('/security', [SecurityController::class, 'status']);
@@ -70,7 +76,10 @@ Route::prefix('api')->group(function () {
         Route::post('/services', [ServiceController::class, 'store']);
         Route::put('/services/{id}', [ServiceController::class, 'update']);
         Route::delete('/services/{id}', [ServiceController::class, 'destroy']);
-        Route::put('/staff/{id}', [StaffController::class, 'update']);
+        Route::put('/staff/{id}', [StaffController::class, 'update'])->whereNumber('id');
+        Route::get('/staff/absences', [StaffController::class, 'absences']);
+        Route::post('/staff/{id}/absences', [StaffController::class, 'addAbsence'])->whereNumber('id');
+        Route::delete('/staff/absences/{id}', [StaffController::class, 'removeAbsence'])->whereNumber('id');
         Route::put('/site', [SiteController::class, 'update']);
         Route::delete('/site', [SiteController::class, 'reset']);
         Route::get('/gallery/admin', [GalleryController::class, 'adminIndex']);

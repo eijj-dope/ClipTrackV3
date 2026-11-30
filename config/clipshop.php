@@ -22,10 +22,18 @@ return [
     'sms' => [
         // log = only write texts to storage/logs/laravel.log (safe for testing, costs nothing)
         // semaphore = really send through Semaphore (needs SEMAPHORE_API_KEY and load/credits)
+        // textbee = send from your own Android phone through TextBee (needs TEXTBEE_API_KEY, see docs/SMS_TEXTBEE.md)
         'driver' => env('SMS_DRIVER', 'log'),
         'sender' => env('SMS_SENDER_NAME', ''),
         'semaphore_key' => env('SEMAPHORE_API_KEY', ''),
-        'textbee_key'       => env('TEXTBEE_API_KEY', ''),
-        'textbee_device_id' => env('TEXTBEE_DEVICE_ID', ''),
+        'textbee_key' => env('TEXTBEE_API_KEY', ''),
+        'textbee_device' => env('TEXTBEE_DEVICE_ID', ''),          // optional: which phone sends (empty = your default phone)
+        'textbee_sim' => env('TEXTBEE_SIM_SLOT', ''),              // optional, dual-SIM phones: 0 = SIM 1, 1 = SIM 2
+        'textbee_url' => env('TEXTBEE_BASE_URL', 'https://api.textbee.dev/api/v1'),
+        // Only if you see "cURL error 60: SSL certificate problem": full path to a cacert.pem file (https://curl.se/ca/cacert.pem)
+        'textbee_ca_bundle' => env('TEXTBEE_CA_BUNDLE', ''),
+        // Which events send a text. "all", or a list such as: confirmed,reminder,feedback
+        // (events: received, confirmed, cancelled, rescheduled, reminder, feedback). Fewer texts = the free TextBee plan lasts longer.
+        'events' => env('SMS_EVENTS', 'all'),
     ],
 ];

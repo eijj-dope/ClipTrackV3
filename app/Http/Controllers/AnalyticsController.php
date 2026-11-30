@@ -37,7 +37,7 @@ class AnalyticsController extends Controller
         if ($u->isAdmin()) {
             $staffId = $r->query('staff') ? (int) $r->query('staff') : null;
         } else {
-            $staffId = $u->staff_id ?: -1;   // staff can only ever see their own numbers
+            $staffId = $u->staff_id ?: null;   // the shared staff account has no barber profile, so it sees the whole shop (no barber filter)
         }
         return [$from, $to, $staffId, null];
     }

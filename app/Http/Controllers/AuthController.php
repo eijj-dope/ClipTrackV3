@@ -2,21 +2,25 @@
 
 namespace App\Http\Controllers;
 
+use App\Mail\PasswordResetMail;
 use App\Models\AuditLog;
 use App\Models\BiometricProfile;
 use App\Models\User;
 use App\Support\FaceMatcher;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Validator;
 
-// Module 1: login, logout, who am I
+// Module 1: login, logout, who am I, forgot / reset password
 class AuthController extends Controller
 {
     private function userData($u): array
     {
-        return ['id' => $u->id, 'username' => $u->username, 'role' => $u->role, 'name' => $u->full_name, 'staffId' => $u->staff_id];
+        return ['id' => $u->id, 'username' => $u->username, 'role' => $u->role, 'name' => $u->full_name, 'email' => $u->email, 'staffId' => $u->staff_id];
     }
 
     // Step 1: username + password.
@@ -166,6 +170,103 @@ class AuthController extends Controller
         $u->save();
         AuditLog::record($u->full_name, $u->full_name . ' changed their password');
         return response()->json(['ok' => true]);
+    }
+
+    /* ---------- Forgot password ---------- */
+
+    private const RESET_MINUTES = 60;
+
+    // Step 1: "Forgot password?" - username or recovery email in, one-time link out (by email).
+    // The answer is always the same, so nobody can use this form to find out which usernames or emails exist.
+    public function forgot(Request $request)
+    {
+        $id = strtolower(trim((string) $request->input('identifier')));
+        if ($id === '') {
+            return response()->json(['error' => 'Enter your username or recovery email.'], 422);
+        }
+
+        $user = User::where('username', $id)->orWhere('email', $id)->first();
+        if ($user && $user->email) {
+            $token = Str::random(40);
+            DB::table('account_password_resets')->where('user_id', $user->id)->delete();   // only the newest link works
+            DB::table('account_password_resets')->insert([
+                'user_id' => $user->id,
+                'token_hash' => hash('sha256', $token),
+                'expires_at' => now()->addMinutes(self::RESET_MINUTES),
+                'created_at' => now(),
+            ]);
+            try {
+                Mail::to($user->email)->send(new PasswordResetMail($user->full_name, url('/reset-password/' . $token), self::RESET_MINUTES));
+                AuditLog::record($user->full_name, 'Password reset link requested for ' . $user->full_name);
+            } catch (\Throwable $e) {
+                report($e);   // the person still sees the normal answer; the error is in storage/logs/laravel.log
+            }
+        }
+        return response()->json(['ok' => true, 'message' => 'If that account has a recovery email, a reset link is on its way. It expires in ' . self::RESET_MINUTES . ' minutes.']);
+    }
+
+    private function resetRow(string $token)
+    {
+        if (!preg_match('/^[A-Za-z0-9]{40}$/', $token)) {
+            return null;
+        }
+        return DB::table('account_password_resets')
+            ->where('token_hash', hash('sha256', $token))
+            ->where('expires_at', '>', now())
+            ->first();
+    }
+
+    // Step 2a: does this link still work? (the page asks before it shows the new-password form)
+    public function resetCheck($token)
+    {
+        $row = $this->resetRow((string) $token);
+        $user = $row ? User::find($row->user_id) : null;
+        if (!$user) {
+            return response()->json(['error' => 'This reset link has expired or was already used. Please ask for a new one.'], 410);
+        }
+        return response()->json(['ok' => true, 'name' => $user->full_name]);
+    }
+
+    // Step 2b: choose the new password.
+    public function reset(Request $request)
+    {
+        $v = Validator::make($request->all(), [
+            'token' => 'required|string',
+            'password' => 'required|string|min:6|max:100',
+        ]);
+        if ($v->fails()) {
+            return response()->json(['error' => $v->errors()->first()], 422);
+        }
+        $row = $this->resetRow((string) $request->token);
+        $user = $row ? User::find($row->user_id) : null;
+        if (!$user) {
+            return response()->json(['error' => 'This reset link has expired or was already used. Please ask for a new one.'], 410);
+        }
+        $user->password = $request->password;   // hashed automatically by the User model
+        $user->save();
+        DB::table('account_password_resets')->where('user_id', $user->id)->delete();   // the link works only once
+        AuditLog::record($user->full_name, $user->full_name . ' reset their password with the email link');
+        return response()->json(['ok' => true]);
+    }
+
+    // Logged-in user sets or changes their recovery email (needs the current password).
+    public function changeEmail(Request $request)
+    {
+        $u = Auth::user();
+        $v = Validator::make($request->all(), [
+            'email' => 'required|email|max:120|unique:users,email,' . $u->id,
+            'current' => 'required|string',
+        ]);
+        if ($v->fails()) {
+            return response()->json(['error' => $v->errors()->first()], 422);
+        }
+        if (!Hash::check($request->current, $u->password)) {
+            return response()->json(['error' => 'Your current password is incorrect.'], 422);
+        }
+        $u->email = strtolower(trim($request->email));
+        $u->save();
+        AuditLog::record($u->full_name, $u->full_name . ' updated their recovery email');
+        return response()->json(['ok' => true, 'email' => $u->email]);
     }
 
     public function me()

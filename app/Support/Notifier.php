@@ -30,7 +30,7 @@ class Notifier
             }
             $msg = self::compose($a, $event);
 
-            if (config('clipshop.notify.sms') && !empty($client->contact)) {
+            if (config('clipshop.notify.sms') && !empty($client->contact) && self::smsAllowed($event)) {
                 self::deliverSms($client->contact, $msg['sms'], $event, $a->id);
             }
             if (config('clipshop.notify.email') && !empty($client->email)) {
@@ -39,6 +39,16 @@ class Notifier
         } catch (\Throwable $e) {
             report($e);
         }
+    }
+
+    // SMS_EVENTS in .env: "all" or a list like confirmed,reminder,feedback
+    private static function smsAllowed(string $event): bool
+    {
+        $list = strtolower(trim((string) config('clipshop.sms.events', 'all')));
+        if ($list === '' || $list === 'all') {
+            return true;
+        }
+        return in_array($event, array_map('trim', explode(',', $list)), true);
     }
 
     // Used by the admin "Send a test" form. Returns ['status' => ..., 'error' => ...]
