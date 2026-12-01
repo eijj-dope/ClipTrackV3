@@ -585,7 +585,7 @@ function renderLogin(){
     e.preventDefault();
     var err=$('#lErr');err.textContent='';
     api.post('/auth/login',{username:$('#lUser').value.trim(),password:$('#lPass').value})
-    .then(function(u){if(u&&u.needsFace){loginFaceStep(u.name);return null;}return afterLogin(u);})
+    .then(function(u){if(u&&u.needsFace){loginName=u.name;loginFaceStep(u.name);return null;}return afterLogin(u);})
     .catch(function(ex){session=null;err.textContent=ex.message||'Could not log in.';});
   };
 }
@@ -915,7 +915,7 @@ function staffModal(id){
 
 /* ---------- Gallery (admin) ---------- */
 // Shrinks a picture in the browser before upload, so phone photos stay small and fast.
-function readImage(file,max){
+function readImage(file,max,quality){
   return new Promise(function(resolve,reject){
     if(!file||!/^image\//.test(file.type)){reject(new Error('That file is not a picture.'));return;}
     var url=URL.createObjectURL(file),im=new Image();
@@ -923,7 +923,7 @@ function readImage(file,max){
       var w=im.naturalWidth,h=im.naturalHeight,k=Math.min(1,max/Math.max(w,h));
       var c=document.createElement('canvas');c.width=Math.max(1,Math.round(w*k));c.height=Math.max(1,Math.round(h*k));
       var x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(im,0,0,c.width,c.height);
-      URL.revokeObjectURL(url);resolve(c.toDataURL('image/jpeg',0.84));
+      URL.revokeObjectURL(url);resolve(c.toDataURL('image/jpeg',quality||0.84));
     };
     im.onerror=function(){URL.revokeObjectURL(url);reject(new Error('Could not read that picture. Try a JPG or PNG.'));};
     im.src=url;
@@ -1595,31 +1595,28 @@ function anDays(rows){
     rows.map(function(r){return '<div class="hbar"><span class="hl">'+r.day+'</span><div class="ht"><div class="hf" style="width:'+(r.bookings?Math.max(2,r.bookings/max*100):0).toFixed(1)+'%"></div></div><span class="hv"><b>'+r.bookings+' booking'+(r.bookings===1?'':'s')+'</b> <span class="muted">'+pesoD(r.sales)+'</span></span></div>';}).join('')+'</div>';
 }
 
-/* ---------- Face and ID (camera + face-api.js) ---------- */
-// Face recognition runs in the browser with face-api.js (files in public/vendor/face-api, nothing is sent to other sites).
-// The browser turns a face into 128 numbers; only those numbers are sent to the server, which makes the decision.
-var FACE_DIR='/vendor/face-api/';
-// The "turn your head" check proves a real person is in front of the camera (not a photo held up to it).
-var LIVENESS_ON=true;
-var faceReady=null,camStreams=[];
-function loadFaceApi(){
-  if(faceReady)return faceReady;
-  faceReady=new Promise(function(res,rej){
-    if(window.faceapi){res();return;}
-    var s=document.createElement('script');s.src=FACE_DIR+'face-api.js';
-    s.onload=res;s.onerror=function(){rej(new Error('Could not load the face recognition files.'));};
-    document.head.appendChild(s);
-  }).then(function(){
-    var n=window.faceapi.nets,M=FACE_DIR+'model';
-    return Promise.all([n.tinyFaceDetector.loadFromUri(M),n.ssdMobilenetv1.loadFromUri(M),n.faceLandmark68Net.loadFromUri(M),n.faceRecognitionNet.loadFromUri(M)]);
-  }).catch(function(e){faceReady=null;throw e;});
-  return faceReady;
-}
-function openCamera(video){
+/* ---------- Face and ID (camera + ID Analyzer) ---------- */
+// The browser only takes the pictures (a selfie and a photo of the ID). The SERVER sends them to ID Analyzer, which checks
+// that the ID is a real document and that the selfie is a live person who is the one on the ID. See docs/FACE_ID_LOGIN.md.
+var camStreams=[],loginName='';
+// Opens the camera in <video>. facing = 'user' (front, the selfie camera) or 'environment' (back camera, best for an ID).
+// A laptop has one camera: 'environment' is only a wish ("ideal"), so it simply uses the webcam.
+function openCamera(video,facing,hd){
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)return Promise.reject(new Error('This browser cannot use the camera. Websites can only use it over https (or on localhost).'));
-  return navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false}).then(function(stream){
+  facing=facing||'user';
+  var old=video.srcObject;if(old){old.getTracks().forEach(function(t){t.stop();});camStreams=camStreams.filter(function(x){return x!==old;});}
+  return navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing},width:{ideal:hd?1920:1280},height:{ideal:hd?1080:720}},audio:false}).then(function(stream){
     camStreams.push(stream);video.srcObject=stream;video.muted=true;video.setAttribute('playsinline','');
-    return video.play().then(function(){});
+    video.dataset.facing=facing;
+    return video.play().then(function(){
+      // Mirror only a selfie from the FRONT camera (like a mirror, easier to line up). An ID is never mirrored: its text must read normally.
+      var box=video.closest('.cam');
+      if(box){
+        var usesFront=(function(){var t=stream.getVideoTracks()[0],st=t&&t.getSettings?t.getSettings():{};return st.facingMode?st.facingMode==='user':facing==='user';})();
+        box.classList.toggle('mirror',box.dataset.mirror==='1'&&usesFront);
+        showFlip(box);
+      }
+    });
   }).catch(function(e){
     var n=e&&e.name;
     throw new Error(n==='NotAllowedError'?'The camera is blocked. Allow the camera for this site, then try again.':n==='NotFoundError'?'No camera was found on this device.':'Could not start the camera.');
@@ -1628,81 +1625,93 @@ function openCamera(video){
 function stopCameras(){
   camStreams.forEach(function(s){s.getTracks().forEach(function(t){t.stop();});});camStreams=[];
   document.querySelectorAll('.cam video').forEach(function(v){v.srcObject=null;});
+  document.querySelectorAll('.cam-flip').forEach(function(b){b.hidden=true;});
 }
-function camHtml(){return '<div class="cam"><video playsinline muted></video><div class="cam-oval"></div><div class="cam-msg" role="status">Press the button to open the camera.</div></div>';}
+// The flip button shows only when the device has more than one camera (a phone), or is a touch phone/tablet. A laptop with one webcam never sees it.
+function showFlip(box){
+  var btn=box.querySelector('.cam-flip');if(!btn)return;
+  var touch=window.matchMedia&&matchMedia('(pointer:coarse)').matches;
+  if(!navigator.mediaDevices||!navigator.mediaDevices.enumerateDevices){btn.hidden=!touch;return;}
+  navigator.mediaDevices.enumerateDevices().then(function(list){
+    var n=list.filter(function(d){return d.kind==='videoinput';}).length;
+    btn.hidden=!(n>1||touch);
+  }).catch(function(){btn.hidden=!touch;});
+}
+// opts.oval: face guide (selfie only; the ID camera has none). opts.mirror: mirror the preview of the front camera (selfie only).
+function camHtml(opts){
+  opts=opts||{};
+  return '<div class="cam'+(opts.oval?'':' cam-id')+'" data-mirror="'+(opts.mirror?'1':'0')+'"><video playsinline muted></video>'+
+    (opts.oval?'<div class="cam-oval"></div>':'')+
+    '<button type="button" class="cam-flip" hidden aria-label="Switch between the front and back camera" title="Switch camera"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l1.5-2h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><path d="M9 13.5a3.2 3.2 0 0 1 5.6-2.1M15 13.5a3.2 3.2 0 0 1-5.6 2.1"/><path d="M14.8 9.9v1.8h-1.8M9.2 17.1v-1.8h1.8"/></svg></button>'+
+    '<div class="cam-msg" role="status">Press the button to open the camera.</div></div>';
+}
 function sayer(root){var el=root.querySelector('.cam-msg'),box=root.querySelector('.cam');return function(t,good){if(el)el.textContent=t;if(box)box.classList.toggle('ok',!!good);};}
-// 0.5 = looking straight at the camera. Above 0.5 = turned to the person's left, below = to their right (camera is not mirrored).
-function yawRatio(p){var w=p[16].x-p[0].x;return w>0?(p[30].x-p[0].x)/w:.5;}
-function avgDesc(list){var out=[];for(var i=0;i<128;i++){var t=0;list.forEach(function(d){t+=d[i];});out.push(t/list.length);}return out;}
-function detectLive(video){
-  return faceapi.detectSingleFace(video,new faceapi.TinyFaceDetectorOptions({inputSize:320,scoreThreshold:.5})).withFaceLandmarks().withFaceDescriptor();
+// Makes the flip button of one camera box work: stops the current camera and opens the other one.
+function wireFlip(box,hd,say){
+  var btn=box.querySelector('.cam-flip'),video=box.querySelector('video');
+  btn.onclick=function(){
+    var next=video.dataset.facing==='environment'?'user':'environment';
+    btn.disabled=true;
+    openCamera(video,next,hd).catch(function(ex){
+      // The other camera is missing or blocked: go back to the first one.
+      return openCamera(video,video.dataset.facing==='environment'?'environment':'user',hd).then(function(){if(say)say('There is no other camera on this device.');});
+    }).catch(function(){}).then(function(){btn.disabled=false;});
+  };
 }
-// Looks at the camera again and again until step() says it is done (or time runs out).
-function scanLoop(video,step,timeoutMs){
-  return new Promise(function(resolve,reject){
-    var t0;
-    // The very first detection is slow (the model warms up), so it runs before the time limit starts counting.
-    Promise.resolve(detectLive(video)).catch(function(){}).then(function(){t0=Date.now();tick();});
-    function tick(){
-      if(!video.srcObject){reject(new Error('cancelled'));return;}
-      if(Date.now()-t0>timeoutMs){reject(new Error('Time is up. Please try again.'));return;}
-      detectLive(video).then(function(det){
-        var r=step(det);
-        if(r&&r.done)resolve(r.value);else setTimeout(tick,60);
-      }).catch(reject);
+// One frame of the camera as a JPG picture, NOT mirrored (the preview may be mirrored, the picture never is).
+function snap(video,max,q){
+  var w=video.videoWidth,h=video.videoHeight,k=Math.min(1,max/Math.max(w,h));
+  var c=document.createElement('canvas');c.width=Math.max(1,Math.round(w*k));c.height=Math.max(1,Math.round(h*k));
+  c.getContext('2d').drawImage(video,0,0,c.width,c.height);
+  return c.toDataURL('image/jpeg',q);
+}
+// Selfie: press the button to open the front camera, press again to take the picture. onDone gets the picture.
+// btn is the button that opens the camera; its label changes to "Take selfie".
+function wireSelfie(root,btn,errEl,onDone){
+  var box=root.querySelector('.cam'),video=box.querySelector('video'),say=sayer(root),open=false;
+  wireFlip(box,false,say);
+  btn.onclick=function(){
+    errEl.textContent='';
+    if(!open){
+      var oldShot=box.querySelector('.cam-shot');if(oldShot)oldShot.remove();
+      box.classList.remove('taken');
+      btn.disabled=true;say('Opening the camera...');
+      openCamera(video,'user',false).then(function(){
+        open=true;btn.disabled=false;btn.textContent='Take selfie';
+        say('Face inside the oval, in good light, looking straight at the camera. Then press Take selfie.');
+      }).catch(function(ex){stopCameras();btn.disabled=false;btn.textContent='Try again';errEl.textContent=(ex&&ex.message)||'Something went wrong.';say('Press the button to try again.');});
+      return;
     }
-  });
-}
-// Login scan: look straight, turn the head to a random side, look straight again, then capture the face.
-function liveScan(video,say){
-  var want=Math.random()<.5?'left':'right',phase=LIVENESS_ON?'center':'capture',hold=0,caps=[];
-  say('Getting ready. This can take a few seconds...');
-  return scanLoop(video,function(det){
-    if(!det){hold=0;caps=[];say('Move so your face is inside the oval, in good light.');return;}
-    var y=yawRatio(det.landmarks.positions),front=Math.abs(y-.5)<.08;
-    if(phase==='center'){
-      say('Look straight at the camera',front);
-      if(front){if(++hold>=3){phase='turn';hold=0;}}else hold=0;
-    }else if(phase==='turn'){
-      say('Now slowly turn your head to your '+want.toUpperCase());
-      var ok=want==='left'?y>=.62:y<=.38;
-      if(ok){if(++hold>=2){phase='capture';hold=0;}}else hold=0;
-    }else{
-      if(front&&det.detection.score>.6){caps.push(Array.from(det.descriptor));say('Hold still...',true);if(caps.length>=3)return {done:true,value:avgDesc(caps)};}
-      else{caps=[];say('Look straight at the camera');}
-    }
-  },30000);
-}
-// Registration scan: five clear, straight-on pictures of the face.
-function enrollScan(video,say){
-  var caps=[],last=0;
-  say('Getting ready. This can take a few seconds...');
-  return scanLoop(video,function(det){
-    if(!det||det.detection.score<.6){caps=[];say('Face inside the oval, in good light.');return;}
-    if(Math.abs(yawRatio(det.landmarks.positions)-.5)>.1){say('Look straight at the camera');return;}
-    var now=Date.now();if(now-last<500)return;last=now;
-    caps.push(Array.from(det.descriptor));say('Hold still... '+caps.length+' of 5',true);
-    if(caps.length>=5)return {done:true,value:caps};
-  },40000);
+    if(!video.videoWidth){say('The camera is not ready yet. One moment...');return;}
+    var shot=snap(video,800,.9);
+    stopCameras();open=false;btn.textContent='Retake selfie';
+    // Show the picture that was taken (mirrored like the preview was), so a bad one can be retaken.
+    var im=document.createElement('img');im.className='cam-shot';im.alt='Your selfie';im.src=shot;
+    box.insertBefore(im,box.querySelector('.cam-msg'));box.classList.add('taken');
+    onDone(shot);
+  };
 }
 
-// ID picture: upload a photo or take one with the camera. onResult gets {descriptor,image} once a face is found on it, else null.
+// ID picture: upload a photo or take one with the camera (no face oval here, and flippable on a phone). onResult gets {image} or null.
 function idPickerHtml(){
-  return '<div class="idpick"><div class="idprev" id="idPrev"><span class="muted">No ID photo yet</span></div><div class="idbtns"><label class="btn">Upload photo<input type="file" id="idFile" accept="image/*" hidden></label><button type="button" class="btn" id="idCamBtn">Use camera</button></div><div id="idCam" hidden>'+camHtml()+'<button type="button" class="btn primary" id="idShot">Take photo</button></div><p class="muted" id="idMsg" role="status"></p></div>';
+  return '<div class="idpick"><div class="idprev" id="idPrev"><span class="muted">No ID photo yet</span></div><div class="idbtns"><label class="btn">Upload photo<input type="file" id="idFile" accept="image/*" hidden></label><button type="button" class="btn" id="idCamBtn">Use camera</button></div><div id="idCam" hidden>'+camHtml({oval:false,mirror:false})+'<button type="button" class="btn primary" id="idShot">Take photo</button></div><p class="muted" id="idMsg" role="status"></p></div>';
 }
 function wireIdPicker(root,onResult){
-  var prev=root.querySelector('#idPrev'),msg=root.querySelector('#idMsg'),cam=root.querySelector('#idCam'),video=cam.querySelector('video');
+  var prev=root.querySelector('#idPrev'),msg=root.querySelector('#idMsg'),cam=root.querySelector('#idCam'),box=cam.querySelector('.cam'),video=box.querySelector('video');
+  wireFlip(box,true,function(t){msg.textContent=t;});
   function use(dataUrl){
-    onResult(null);msg.textContent='Reading the ID...';
+    onResult(null);msg.textContent='Reading the picture...';
     var im=new Image();
     im.onload=function(){
-      loadFaceApi().then(function(){return faceapi.detectSingleFace(im,new faceapi.SsdMobilenetv1Options({minConfidence:.5})).withFaceLandmarks().withFaceDescriptor();})
-      .then(function(det){
-        prev.innerHTML='';im.alt='Your ID photo';prev.appendChild(im);
-        if(!det){msg.textContent='No face found on this ID. Use a clear, well-lit photo where the picture on the ID is visible.';return;}
-        msg.textContent='Face found on the ID.';
-        onResult({descriptor:Array.from(det.descriptor),image:dataUrl});
-      }).catch(function(e){msg.textContent=(e&&e.message)||'Could not read the ID.';});
+      prev.innerHTML='';im.alt='Your ID photo';prev.appendChild(im);
+      // Too small to read: say so now, before a check is spent on it.
+      if(Math.max(im.naturalWidth,im.naturalHeight)<700){msg.textContent='This picture is too small to read. Take it again closer, or upload a bigger photo.';return;}
+      msg.textContent='ID photo ready. Make sure all four corners are visible and the text is sharp.';
+      // A small copy is what gets stored (the full-size picture is only used for the check): keeps the database row small.
+      var k=Math.min(1,700/Math.max(im.naturalWidth,im.naturalHeight)),c=document.createElement('canvas');
+      c.width=Math.max(1,Math.round(im.naturalWidth*k));c.height=Math.max(1,Math.round(im.naturalHeight*k));
+      c.getContext('2d').drawImage(im,0,0,c.width,c.height);
+      onResult({image:dataUrl,thumb:c.toDataURL('image/jpeg',.7)});
     };
     im.onerror=function(){msg.textContent='Could not read that picture.';};
     im.src=dataUrl;
@@ -1710,17 +1719,17 @@ function wireIdPicker(root,onResult){
   root.querySelector('#idFile').onchange=function(e){
     var f=e.target.files[0];e.target.value='';if(!f)return;
     cam.hidden=true;stopCameras();
-    readImage(f,1000).then(use).catch(function(ex){msg.textContent=ex.message;});
+    readImage(f,1600,.9).then(use).catch(function(ex){msg.textContent=ex.message;});
   };
   root.querySelector('#idCamBtn').onclick=function(){
-    cam.hidden=false;sayer(cam)('Hold the ID close, with its photo clearly visible.');
-    openCamera(video).catch(function(ex){msg.textContent=ex.message;});
+    cam.hidden=false;sayer(cam)('Hold the ID flat and fill the frame. The photo and text must be sharp.');
+    // Back camera first (phones); a laptop only has its webcam, which is used as it is (not mirrored).
+    openCamera(video,'environment',true).catch(function(ex){msg.textContent=ex.message;});
   };
   root.querySelector('#idShot').onclick=function(){
     if(!video.videoWidth){msg.textContent='The camera is not ready yet.';return;}
-    var c=document.createElement('canvas');c.width=video.videoWidth;c.height=video.videoHeight;
-    c.getContext('2d').drawImage(video,0,0);
-    stopCameras();cam.hidden=true;use(c.toDataURL('image/jpeg',.9));
+    var shot=snap(video,1600,.9);
+    stopCameras();cam.hidden=true;use(shot);
   };
 }
 
@@ -1737,40 +1746,33 @@ function loginRestart(ex){
   return false;
 }
 function loginFaceStep(name){
-  var card=$('.login');
-  $('.login-stage').classList.add('scanning');   // freeze the decorative animation so the face scan gets the full speed of the device
-  card.innerHTML='<span class="login-chip">Step 2 of 3</span><h1>Face check</h1><p class="muted">Hi '+esc(name)+'! We need to confirm it is really you.</p>'+camHtml()+'<p id="lErr" class="err" role="alert"></p><div class="stepbtns"><button class="btn" id="fCancel" type="button">Cancel</button><button class="btn primary" id="fStart" type="button">Start camera</button></div>';
-  var video=card.querySelector('video'),say=sayer(card),err=$('#lErr'),btn=$('#fStart'),busy=false;
+  var card=$('.login'),shot=null;
+  $('.login-stage').classList.add('scanning');   // freeze the decorative animation so the camera gets the full speed of the device
+  card.innerHTML='<span class="login-chip">Step 2 of 3</span><h1>Selfie check</h1><p class="muted">Hi '+esc(name)+'! Take a live selfie so we can confirm it is really you.</p>'+camHtml({oval:true,mirror:true})+'<p id="lErr" class="err" role="alert"></p><div class="stepbtns"><button class="btn" id="fCancel" type="button">Cancel</button><button class="btn" id="fNext" type="button" hidden>Continue</button><button class="btn primary" id="fStart" type="button">Start camera</button></div>';
+  var err=$('#lErr'),next=$('#fNext');
   $('#fCancel').onclick=function(){stopCameras();api.post('/auth/cancel').catch(function(){});renderLogin();};
-  btn.onclick=function(){
-    if(busy)return;busy=true;btn.disabled=true;err.textContent='';
-    say('Loading face recognition. The first time can take a few seconds...');
-    loadFaceApi().then(function(){say('Opening the camera...');return openCamera(video);})
-    .then(function(){return liveScan(video,say);})
-    .then(function(desc){stopCameras();say('Checking...');return api.post('/auth/face',{descriptor:desc});})
-    .then(function(){loginIdStep();})
-    .catch(function(ex){
-      stopCameras();
-      if(ex&&ex.message==='cancelled')return;
-      if(loginRestart(ex))return;
-      busy=false;btn.disabled=false;btn.textContent='Try again';
-      err.textContent=(ex&&ex.message)||'Something went wrong.';say('Press the button to try again.');
-    });
-  };
+  wireSelfie(card,$('#fStart'),err,function(img){
+    shot=img;
+    sayer(card)('Selfie taken. Continue, or retake it.',true);
+    next.hidden=false;next.className='btn primary';$('#fStart').className='btn';
+  });
+  next.onclick=function(){if(shot)loginIdStep(shot);};
 }
-function loginIdStep(){
+function loginIdStep(selfie){
   var card=$('.login'),found=null;
-  card.innerHTML='<span class="login-chip">Step 3 of 3</span><h1>ID check</h1><p class="muted">Show the same ID you registered. The picture on it must match your face.</p>'+idPickerHtml()+'<label>Last 4 letters or digits of the ID number<input id="iLast4" maxlength="4" autocomplete="off" placeholder="For example 9012"></label><p id="lErr" class="err" role="alert"></p><div class="stepbtns"><button class="btn" id="iCancel" type="button">Cancel</button><button class="btn primary" id="iGo" type="button" disabled>Verify and log in</button></div>';
+  card.innerHTML='<span class="login-chip">Step 3 of 3</span><h1>ID check</h1><p class="muted">Show the same ID you registered. Use the real card: a photo of a screen or a copy will be refused.</p>'+idPickerHtml()+'<label>Last 4 letters or digits of the ID number<input id="iLast4" maxlength="4" autocomplete="off" placeholder="For example 9012"></label><p id="lErr" class="err" role="alert"></p><div class="stepbtns"><button class="btn" id="iBack" type="button">Retake selfie</button><button class="btn" id="iCancel" type="button">Cancel</button><button class="btn primary" id="iGo" type="button" disabled>Verify and log in</button></div>';
   var go=$('#iGo'),err=$('#lErr');
   var sync=function(){go.disabled=!(found&&$('#iLast4').value.trim().length===4);};
   wireIdPicker(card,function(r){found=r;sync();});
   $('#iLast4').oninput=sync;
+  $('#iBack').onclick=function(){stopCameras();loginFaceStep(loginName);};
   $('#iCancel').onclick=function(){stopCameras();api.post('/auth/cancel').catch(function(){});renderLogin();};
   go.onclick=function(){
-    go.disabled=true;err.textContent='';
-    api.post('/auth/id',{idDescriptor:found.descriptor,idLast4:$('#iLast4').value.trim()})
+    go.disabled=true;err.textContent='';stopCameras();
+    var msg=card.querySelector('#idMsg');if(msg)msg.textContent='Checking your ID and selfie. This can take a few seconds...';
+    api.post('/auth/verify',{selfie:selfie,idImage:found.image,idLast4:$('#iLast4').value.trim()})
     .then(afterLogin)
-    .catch(function(ex){if(loginRestart(ex))return;err.textContent=(ex&&ex.message)||'Something went wrong.';sync();});
+    .catch(function(ex){if(loginRestart(ex))return;err.textContent=(ex&&ex.message)||'Something went wrong.';if(msg)msg.textContent='';sync();});
   };
 }
 
@@ -1780,13 +1782,13 @@ function viewSecurity(){
   var main;
   if(s.enrolled){
     main='<div class="card"><div class="sechead"><h2>Your face and ID</h2><span class="badge b-confirmed">Registered</span></div>'+
-    '<div class="secgrid"><dl class="secdl"><dt>Registered on</dt><dd>'+esc(s.enrolledAt?new Date(s.enrolledAt).toLocaleString():'')+'</dd><dt>ID</dt><dd>'+esc(s.idType)+', ending in '+esc(s.idLast4)+'</dd><dt>Face scans</dt><dd>'+esc(String(s.faceSamples))+' stored as encrypted numbers (no selfie is kept)</dd></dl>'+
+    '<div class="secgrid"><dl class="secdl"><dt>Registered on</dt><dd>'+esc(s.enrolledAt?new Date(s.enrolledAt).toLocaleString():'')+'</dd><dt>ID</dt><dd>'+esc(s.idType)+', ending in '+esc(s.idLast4)+'</dd><dt>Checked by</dt><dd>ID Analyzer (ID and selfie). No selfie is kept here.</dd></dl>'+
     '<div class="idthumb"><img src="/api/security/id-image?v='+esc(s.enrolledAt||'')+'" alt="Your registered ID"><p class="muted">Only you can see this photo. It is stored encrypted.</p></div></div>'+
     '<div class="secbtns"><button class="btn primary" data-act="sec-enroll">Register again</button><button class="btn danger" data-act="sec-remove">Remove my face and ID</button></div></div>';
   }else{
     main='<div class="card"><div class="sechead"><h2>Secure your account</h2><span class="badge b-pending">Not registered</span></div>'+
-    '<p>Register your face and your ID. From then on, logging in needs three things: your <strong>password</strong>, a <strong>face scan</strong> with a quick head-turn check, and your <strong>ID</strong>, which must match the one you register now.</p>'+
-    '<ul class="plain"><li>Takes about a minute and needs a camera.</li><li>Only encrypted face numbers and your ID photo are stored. No selfies.</li><li>You can remove it any time.</li></ul>'+
+    '<p>Register your face and your ID. From then on, logging in needs three things: your <strong>password</strong>, a live <strong>selfie</strong>, and your <strong>real ID</strong>, which must match the one you register now. Fake IDs, photos of screens and printed photos are refused.</p>'+
+    '<ul class="plain"><li>Takes about a minute and needs a camera.</li><li>Your selfie and ID photo are checked by ID Analyzer, an outside service. Only your ID photo and number are kept here, encrypted. No selfies.</li><li>You can remove it any time.</li></ul>'+
     '<div class="secbtns"><button class="btn primary" data-act="sec-enroll">Register my face and ID</button></div></div>';
   }
   var note=s.enabled===false?'<div class="card"><p class="muted">Face and ID checking at login is switched off in the system settings (BIOMETRIC_LOGIN=false), so registration has no effect yet.</p></div>':'';
@@ -1801,50 +1803,41 @@ function viewSecurity(){
   '<p class="muted" style="margin-top:12px">The camera only works on https:// websites (or on localhost).</p>';
 }
 function enrollWizard(){
-  var en={faces:null,id:null},types=(db.security&&db.security.idTypes)||{};
+  var en={selfie:null,id:null},types=(db.security&&db.security.idTypes)||{};
   function s1(){
-    openModal('<h2>Register your face and ID</h2><p class="muted">Step 1 of 4: Your consent</p><ul class="plain"><li>This system will keep an <strong>encrypted face print</strong> (numbers, not a photo of you) and a <strong>photo of your ID</strong>.</li><li>They are used only to check who you are when you log in.</li><li>You can remove them any time on this page.</li></ul><div class="checks" style="margin:12px 0"><label><input type="checkbox" id="enC">I understand and agree</label></div><p class="err" id="enErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Cancel</button><button type="button" class="btn primary" id="enNext">Continue</button></div>');
+    openModal('<h2>Register your face and ID</h2><p class="muted">Step 1 of 4: Your consent</p><ul class="plain"><li>You will take a <strong>selfie</strong> and a <strong>photo of your government ID</strong>.</li><li>Both pictures are sent securely to <strong>ID Analyzer</strong>, an outside identity-verification service, which checks that the ID is real and that the selfie is you.</li><li>This system keeps only your <strong>ID photo</strong> and number (encrypted). The selfie is not kept by this system.</li><li>They are used only to check who you are when you log in. You can remove them any time on this page.</li></ul><div class="checks" style="margin:12px 0"><label><input type="checkbox" id="enC">I understand and agree</label></div><p class="err" id="enErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Cancel</button><button type="button" class="btn primary" id="enNext">Continue</button></div>');
     $('#enNext').onclick=function(){if(!$('#enC').checked){$('#enErr').textContent='Please tick the box to continue.';return;}s2();};
   }
   function s2(){
-    openModal('<h2>Scan your face</h2><p class="muted">Step 2 of 4: Look straight at the camera, face inside the oval, in good light. Keep still.</p>'+camHtml()+'<p class="err" id="enErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" id="enBack">Back</button><button type="button" class="btn primary" id="enStart">Start camera</button></div>');
-    var root=$('#modal'),video=root.querySelector('video'),say=sayer(root),btn=$('#enStart');
+    openModal('<h2>Take a selfie</h2><p class="muted">Step 2 of 4: Look straight at the camera, face inside the oval, in good light. No hat or sunglasses.</p>'+camHtml({oval:true,mirror:true})+'<p class="err" id="enErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" id="enBack">Back</button><button type="button" class="btn primary" id="enNext" hidden>Continue</button><button type="button" class="btn primary" id="enStart">Start camera</button></div>');
+    var root=$('#modal'),next=$('#enNext'),start=$('#enStart');
     $('#enBack').onclick=function(){stopCameras();s1();};
-    btn.onclick=function(){
-      btn.disabled=true;$('#enErr').textContent='';say('Loading face recognition. The first time can take a few seconds...');
-      loadFaceApi().then(function(){say('Opening the camera...');return openCamera(video);})
-      .then(function(){return enrollScan(video,say);})
-      .then(function(faces){stopCameras();en.faces=faces;s3();})
-      .catch(function(ex){stopCameras();if(ex&&ex.message==='cancelled')return;btn.disabled=false;btn.textContent='Try again';$('#enErr').textContent=(ex&&ex.message)||'Something went wrong.';say('Press the button to try again.');});
-    };
+    wireSelfie(root,start,$('#enErr'),function(img){
+      en.selfie=img;sayer(root)('Selfie taken. Continue, or retake it.',true);
+      next.hidden=false;start.className='btn';
+    });
+    next.onclick=function(){stopCameras();if(en.selfie)s3();};
   }
   function s3(){
-    openModal('<h2>Add your ID</h2><p class="muted">Step 3 of 4: Use your own ID. The photo on it must be your face.</p><label>Type of ID<select id="enType"><option value="">Choose...</option>'+Object.keys(types).map(function(k){return '<option value="'+esc(k)+'">'+esc(types[k])+'</option>';}).join('')+'</select></label><label>ID number<input id="enNum" maxlength="30" autocomplete="off"></label>'+idPickerHtml()+'<p class="err" id="enErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" id="enBack">Back</button><button type="button" class="btn primary" id="enNext" disabled>Continue</button></div>');
+    openModal('<h2>Add your ID</h2><p class="muted">Step 3 of 4: Use your own government ID (the real card, not a copy or a screen). The photo on it must be your face.</p><label>Type of ID<select id="enType"><option value="">Choose...</option>'+Object.keys(types).map(function(k){return '<option value="'+esc(k)+'">'+esc(types[k])+'</option>';}).join('')+'</select></label><label>ID number<input id="enNum" maxlength="30" autocomplete="off"></label>'+idPickerHtml()+'<p class="err" id="enErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" id="enBack">Back</button><button type="button" class="btn primary" id="enNext" disabled>Continue</button></div>');
     var root=$('#modal'),next=$('#enNext');
     var sync=function(){
       var ok=en.id&&$('#enType').value&&/^[A-Za-z0-9\- ]{4,30}$/.test($('#enNum').value.trim());
       next.disabled=!ok;
     };
-    wireIdPicker(root,function(r){
-      en.id=r;$('#enErr').textContent='';
-      if(r){
-        var best=Math.min.apply(null,en.faces.map(function(f){return faceapi.euclideanDistance(f,r.descriptor);}));
-        if(best>0.6){en.id=null;$('#enErr').textContent='The face on this ID does not look like the face you just scanned. Please use your own ID.';}
-      }
-      sync();
-    });
+    wireIdPicker(root,function(r){en.id=r;$('#enErr').textContent='';sync();});
     $('#enType').onchange=sync;$('#enNum').oninput=sync;
     $('#enBack').onclick=function(){stopCameras();s2();};
     next.onclick=function(){en.idType=$('#enType').value;en.idNumber=$('#enNum').value.trim();stopCameras();s4();};
   }
   function s4(){
-    openModal('<h2>Confirm with your password</h2><p class="muted">Step 4 of 4: This stops anyone else from changing your face and ID.</p><label>Your password<input type="password" id="enPw" autocomplete="current-password"></label><p class="err" id="enErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" id="enBack">Back</button><button type="button" class="btn primary" id="enSave">Save</button></div>');
+    openModal('<h2>Confirm with your password</h2><p class="muted">Step 4 of 4: This stops anyone else from changing your face and ID. Checking the ID can take a few seconds.</p><label>Your password<input type="password" id="enPw" autocomplete="current-password"></label><p class="err" id="enErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" id="enBack">Back</button><button type="button" class="btn primary" id="enSave">Save</button></div>');
     $('#enBack').onclick=s3;
     $('#enSave').onclick=function(){
-      var b=this;b.disabled=true;$('#enErr').textContent='';
-      api.post('/security/enroll',{password:$('#enPw').value,consent:true,faces:en.faces,idDescriptor:en.id.descriptor,idImage:en.id.image,idType:en.idType,idNumber:en.idNumber})
+      var b=this;b.disabled=true;b.textContent='Checking...';$('#enErr').textContent='';
+      api.post('/security/enroll',{password:$('#enPw').value,consent:true,selfie:en.selfie,idImage:en.id.image,idThumb:en.id.thumb,idType:en.idType,idNumber:en.idNumber})
       .then(function(){closeModal();return refresh();}).then(function(){toast('Face and ID registered. You will be asked for them next time you log in.');})
-      .catch(function(ex){$('#enErr').textContent=(ex&&ex.message)||'Something went wrong.';b.disabled=false;});
+      .catch(function(ex){$('#enErr').textContent=(ex&&ex.message)||'Something went wrong.';b.disabled=false;b.textContent='Save';});
     };
   }
   s1();

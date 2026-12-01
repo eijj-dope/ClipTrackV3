@@ -5,36 +5,34 @@ namespace App\Http\Controllers;
 use App\Models\AuditLog;
 use App\Models\BiometricProfile;
 use App\Models\User;
-use App\Support\FaceMatcher;
+use App\Support\IdAnalyzer;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 
-// "Face and ID" page: staff and admin register (or remove) their face and ID.
-// The checks at login live in AuthController.
+// "Face and ID" page: staff and admin register (or remove) their ID.
+// The selfie and the ID photo are checked by ID Analyzer (App\Support\IdAnalyzer). The checks at login live in AuthController.
 class SecurityController extends Controller
 {
+    // Government-issued IDs only: ID Analyzer reads and authenticates official documents, so school and company IDs would always be refused.
     public const ID_TYPES = [
         'philsys' => 'National ID (PhilSys)',
         'drivers' => "Driver's license",
         'passport' => 'Passport',
         'umid' => 'UMID',
-        'school' => 'School ID',
-        'company' => 'Company ID',
         'other' => 'Other government ID',
     ];
 
     private function statusFor(?BiometricProfile $p): array
     {
         if (!$p || !$p->isCurrent()) {
-            // 'outdated' = registered with the older face system, must be registered again
+            // 'outdated' = registered with the older face system (before ID Analyzer), must be registered again
             return ['enrolled' => false, 'outdated' => (bool) $p, 'idTypes' => self::ID_TYPES, 'enabled' => (bool) config('clipshop.biometric_login')];
         }
         return [
             'enrolled' => true,
             'idType' => self::ID_TYPES[$p->id_type] ?? $p->id_type,
             'idLast4' => BiometricProfile::last4((string) $p->id_number),
-            'faceSamples' => count($p->face_descriptors ?? []),
             'enrolledAt' => optional($p->enrolled_at)->toIso8601String(),
             'idTypes' => self::ID_TYPES,
             'enabled' => (bool) config('clipshop.biometric_login'),
@@ -61,37 +59,6 @@ class SecurityController extends Controller
             return response()->json(['error' => 'Please tick the consent box first.'], 422);
         }
 
-        // Face prints from the live scan (3 to 5 of them)
-        $rawFaces = $request->input('faces');
-        if (!is_array($rawFaces) || count($rawFaces) < 3 || count($rawFaces) > 5) {
-            return response()->json(['error' => 'The face scan was not complete. Please scan again.'], 422);
-        }
-        $faces = [];
-        foreach ($rawFaces as $f) {
-            $p = FaceMatcher::parse($f);
-            if (!$p) {
-                return response()->json(['error' => 'The face scan was not valid. Please scan again.'], 422);
-            }
-            $faces[] = $p;
-        }
-        // All scans must be the same person
-        foreach ($faces as $i => $a) {
-            foreach ($faces as $j => $b) {
-                if ($j > $i && FaceMatcher::similarity($a, $b) < 0.60) {
-                    return response()->json(['error' => 'The face scans did not look like the same person. Please scan again.'], 422);
-                }
-            }
-        }
-
-        // The face on the ID
-        $idDesc = FaceMatcher::parse($request->input('idDescriptor'));
-        if (!$idDesc) {
-            return response()->json(['error' => 'No face was found on the ID photo. Please upload a clearer photo.'], 422);
-        }
-        if (FaceMatcher::maxSimilarity($faces, $idDesc) < FaceMatcher::faceIdMin()) {
-            return response()->json(['error' => 'The face on the ID does not match the face you scanned. Please use your own ID.'], 422);
-        }
-
         $idType = (string) $request->input('idType');
         if (!isset(self::ID_TYPES[$idType])) {
             return response()->json(['error' => 'Please choose the type of ID.'], 422);
@@ -101,44 +68,49 @@ class SecurityController extends Controller
             return response()->json(['error' => 'Please type the ID number (4 to 30 letters or digits).'], 422);
         }
 
-        // The ID photo itself (the browser shrinks it first)
+        // The selfie (live camera photo) and the ID photo. The browser shrinks both first.
+        $selfie = (string) $request->input('selfie');
         $dataUrl = (string) $request->input('idImage');
-        if (!preg_match('#^data:image/(?:jpeg|png);base64,([A-Za-z0-9+/=\s]+)$#', $dataUrl, $m)) {
-            return response()->json(['error' => 'Please upload a JPG or PNG photo of the ID.'], 422);
+        if (!IdAnalyzer::cleanImage($selfie, 1500000)) {
+            return response()->json(['error' => 'The selfie could not be read. Please take it again.'], 422);
         }
-        $bin = base64_decode(preg_replace('/\s+/', '', $m[1]), true);
-        if ($bin === false || strlen($bin) > 2 * 1024 * 1024 || !@getimagesizefromstring($bin)) {
-            return response()->json(['error' => 'That ID photo could not be read or is too large.'], 422);
+        if (!IdAnalyzer::cleanImage($dataUrl)) {
+            return response()->json(['error' => 'Please use a JPG or PNG photo of the ID that is not too large.'], 422);
+        }
+        // Only a small copy of the ID photo is kept (the full-size one is only used for the check): a big one would not fit in the database packet limit.
+        $thumb = (string) $request->input('idThumb');
+        if (!IdAnalyzer::cleanImage($thumb, 450000)) {
+            return response()->json(['error' => 'Please take or upload the ID photo again.'], 422);
+        }
+
+        // ID Analyzer: is the ID genuine, and is the selfie the person on it?
+        $r = IdAnalyzer::verify($dataUrl, $selfie);
+        if ($r['unavailable']) {
+            return response()->json(['error' => $r['message']], 503);
+        }
+        if (!$r['ok']) {
+            AuditLog::record($user->full_name, 'Face and ID registration refused for ' . $user->full_name . ($r['codes'] ? ' (' . implode(', ', array_slice($r['codes'], 0, 6)) . ')' : ''));
+            return response()->json(['error' => $r['message']], 422);
+        }
+        // The number typed must be the number on the ID (when ID Analyzer could read it), so login compares the same thing later.
+        if ($r['docNumber'] !== null && BiometricProfile::last4($r['docNumber']) !== BiometricProfile::last4($idNumber)) {
+            return response()->json(['error' => 'The ID number you typed does not match the ID. The number we read on it ends in ' . BiometricProfile::last4($r['docNumber']) . '. Please check it.'], 422);
         }
 
         BiometricProfile::updateOrCreate(
             ['user_id' => $user->id],
             [
-                'face_descriptors' => $faces,
-                'id_descriptor' => $idDesc,
+                'provider' => 'idanalyzer',
+                'face_descriptors' => null,
+                'id_descriptor' => null,
                 'id_type' => $idType,
                 'id_number' => $idNumber,
-                'id_image' => $dataUrl,
+                'id_image' => $thumb,
                 'enrolled_at' => now(),
             ]
         );
         AuditLog::record($user->full_name, $user->full_name . ' registered their face and ID');
         return response()->json($this->statusFor($user->fresh()->biometric));
-    }
-
-    // "Test my face scan": how well a live scan matches the registered face (nothing is saved, nobody is logged in or out).
-    public function test(Request $request)
-    {
-        $bio = Auth::user()->biometric;
-        if (!$bio || !$bio->isCurrent()) {
-            return response()->json(['error' => 'Register your face first.'], 422);
-        }
-        $live = FaceMatcher::parse($request->input('descriptor'));
-        if (!$live) {
-            return response()->json(['error' => 'No face was read. Please try again.'], 422);
-        }
-        $sim = FaceMatcher::maxSimilarity($bio->face_descriptors, $live);
-        return response()->json(['similarity' => $sim, 'needed' => FaceMatcher::faceMin(), 'passed' => $sim >= FaceMatcher::faceMin()]);
     }
 
     // Remove my own face and ID

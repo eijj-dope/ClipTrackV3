@@ -2,13 +2,13 @@
 
 namespace App\Models;
 
-use App\Support\FaceMatcher;
 use Illuminate\Database\Eloquent\Model;
 
-// A staff/admin member's registered face and ID. Everything sensitive is encrypted at rest (see casts).
+// A staff/admin member's registered ID. The face and ID are checked by ID Analyzer (see App\Support\IdAnalyzer).
+// Everything sensitive here is encrypted at rest (see casts). No selfie is kept.
 class BiometricProfile extends Model
 {
-    protected $fillable = ['user_id', 'face_descriptors', 'id_descriptor', 'id_type', 'id_number', 'id_image', 'enrolled_at'];
+    protected $fillable = ['user_id', 'provider', 'face_descriptors', 'id_descriptor', 'id_type', 'id_number', 'id_image', 'enrolled_at'];
 
     protected $hidden = ['face_descriptors', 'id_descriptor', 'id_number', 'id_image'];
 
@@ -23,12 +23,11 @@ class BiometricProfile extends Model
         ];
     }
 
-    // False for a face registered with the older system (128 numbers per face): it cannot be compared any more
+    // False for a face registered with an older system (our own face prints, before ID Analyzer): it cannot be used any more
     // and the person has to register again. Until then they log in with the password only.
     public function isCurrent(): bool
     {
-        $faces = $this->face_descriptors;
-        return is_array($faces) && isset($faces[0]) && is_array($faces[0]) && count($faces[0]) >= FaceMatcher::MIN_LEN;
+        return $this->provider === 'idanalyzer';
     }
 
     public function user()

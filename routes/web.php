@@ -46,8 +46,7 @@ Route::prefix('api')->group(function () {
 
     // Login
     Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
-    Route::post('/auth/face', [AuthController::class, 'faceVerify'])->middleware('throttle:30,1');
-    Route::post('/auth/id', [AuthController::class, 'idVerify'])->middleware('throttle:30,1');
+    Route::post('/auth/verify', [AuthController::class, 'verify'])->middleware('throttle:10,1');
     Route::post('/auth/forgot', [AuthController::class, 'forgot'])->middleware('throttle:5,1');
     Route::get('/auth/reset/{token}', [AuthController::class, 'resetCheck'])->where('token', '[A-Za-z0-9]{40}')->middleware('throttle:20,1');
     Route::post('/auth/reset', [AuthController::class, 'reset'])->middleware('throttle:10,1');

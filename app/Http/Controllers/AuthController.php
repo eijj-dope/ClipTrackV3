@@ -7,7 +7,7 @@ use App\Mail\SecurityAlertMail;
 use App\Models\AuditLog;
 use App\Models\BiometricProfile;
 use App\Models\User;
-use App\Support\FaceMatcher;
+use App\Support\IdAnalyzer;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -52,8 +52,8 @@ class AuthController extends Controller
     }
 
     // Step 1: username + password.
-    // People who registered their face and ID are NOT logged in yet: they must pass the face check and the ID check
-    // (faceVerify and idVerify below). The half-finished login is remembered in the session for 5 minutes.
+    // People who registered their face and ID are NOT logged in yet: they must pass the selfie + ID check
+    // (verify below, done by ID Analyzer). The half-finished login is remembered in the session for 5 minutes.
     public function login(Request $request)
     {
         $credentials = [
@@ -79,7 +79,7 @@ class AuthController extends Controller
         RateLimiter::clear($lockKey);
         $user = User::where('username', $credentials['username'])->first();
 
-        if (config('clipshop.biometric_login') && $user->biometric) {
+        if (config('clipshop.biometric_login') && $user->biometric && $user->biometric->isCurrent()) {
             $request->session()->put('bio_pending', ['uid' => $user->id, 'stage' => 'face', 'at' => time(), 'tries' => 0]);
             return response()->json(['needsFace' => true, 'name' => $user->full_name]);
         }
@@ -109,10 +109,10 @@ class AuthController extends Controller
     }
 
     // Counts a wrong try. After 5 the person has to start again from the password.
-    private function failTry(Request $request, array $p, User $user, string $what)
+    private function failTry(Request $request, array $p, User $user, string $what, string $detail = '')
     {
         $p['tries']++;
-        AuditLog::record($user->full_name, 'Failed ' . $what . ' check for ' . $user->full_name . ' (try ' . $p['tries'] . ')');
+        AuditLog::record($user->full_name, 'Failed ' . $what . ' check for ' . $user->full_name . ' (try ' . $p['tries'] . ')' . $detail);
         if ($p['tries'] >= 5) {
             $request->session()->forget('bio_pending');
             return response()->json(['error' => 'Too many wrong tries. Please log in again.', 'restart' => true], 429);
@@ -121,56 +121,50 @@ class AuthController extends Controller
         return null;
     }
 
-    // Step 2: the live face must match the face registered earlier.
-    public function faceVerify(Request $request)
+    // Steps 2 and 3 together: the live selfie (step 2) and the ID shown now (step 3) are sent to ID Analyzer, which checks
+    // that the ID is a real document, and that the selfie is a live person who is the one on the ID.
+    // Then the ID must be the one registered earlier (same last 4 characters of the ID number).
+    // The login stays at stage "face" until everything passes, so the person can retake the selfie or the ID photo.
+    public function verify(Request $request)
     {
         $p = $this->pending($request, 'face');
         if (!$p) {
             return response()->json(['error' => 'Your login timed out. Please log in again.', 'restart' => true], 401);
         }
         $user = User::with('biometric')->find($p['uid']);
-        $live = FaceMatcher::parse($request->input('descriptor'));
-        if (!$user || !$user->biometric || !$live) {
-            return response()->json(['error' => 'No face was read. Please try again.'], 422);
-        }
-        $dist = FaceMatcher::minDistance($user->biometric->face_descriptors, $live);
-        if ($dist > FaceMatcher::FACE_MAX) {
-            if ($stop = $this->failTry($request, $p, $user, 'face')) {
-                return $stop;
-            }
-            return response()->json(['error' => 'Your face did not match. Please try again.'], 422);
-        }
-        $p['stage'] = 'id';
-        $p['tries'] = 0;
-        $p['live'] = $live;
-        $request->session()->put('bio_pending', $p);
-        return response()->json(['ok' => true, 'next' => 'id']);
-    }
-
-    // Step 3: the ID shown now must be the ID registered earlier (same face on it + same ID number ending),
-    // and the face on it must be the person in front of the camera.
-    public function idVerify(Request $request)
-    {
-        $p = $this->pending($request, 'id');
-        if (!$p) {
+        if (!$user || !$user->biometric || !$user->biometric->isCurrent()) {
             return response()->json(['error' => 'Your login timed out. Please log in again.', 'restart' => true], 401);
         }
-        $user = User::with('biometric')->find($p['uid']);
-        $idDesc = FaceMatcher::parse($request->input('idDescriptor'));
-        if (!$user || !$user->biometric || !$idDesc) {
-            return response()->json(['error' => 'No face was found on the ID. Please try a clearer photo.'], 422);
-        }
         $bio = $user->biometric;
-        $okSame = FaceMatcher::distance($bio->id_descriptor, $idDesc) <= FaceMatcher::ID_SAME_MAX;
-        $okLive = FaceMatcher::distance($p['live'], $idDesc) <= FaceMatcher::FACE_ID_MAX;
+        $selfie = (string) $request->input('selfie');
+        $idImage = (string) $request->input('idImage');
         $typed = BiometricProfile::last4((string) $request->input('idLast4'));
-        $okNumber = strlen($typed) === 4 && hash_equals(BiometricProfile::last4((string) $bio->id_number), $typed);
+        if (strlen($typed) !== 4) {
+            return response()->json(['error' => 'Please type the last 4 letters or digits of the ID number.'], 422);
+        }
+        $mismatch = 'That ID does not match the one you registered. Please check it and try again.';
 
-        if (!$okSame || !$okLive || !$okNumber) {
+        // Wrong ending: refuse before spending an ID Analyzer check.
+        $stored = BiometricProfile::last4((string) $bio->id_number);
+        if (!hash_equals($stored, $typed)) {
             if ($stop = $this->failTry($request, $p, $user, 'ID')) {
                 return $stop;
             }
-            return response()->json(['error' => 'That ID does not match the one you registered. Please check it and try again.'], 422);
+            return response()->json(['error' => $mismatch], 422);
+        }
+
+        $r = IdAnalyzer::verify($idImage, $selfie);
+        if ($r['unavailable']) {
+            // The service is down or not set up: not the person's fault, so it does not count as a wrong try.
+            return response()->json(['error' => $r['message']], 503);
+        }
+        $okNumber = $r['docNumber'] === null || hash_equals($stored, BiometricProfile::last4($r['docNumber']));
+        if (!$r['ok'] || !$okNumber) {
+            $detail = $r['codes'] ? ' [' . implode(', ', array_slice($r['codes'], 0, 6)) . ']' : '';
+            if ($stop = $this->failTry($request, $p, $user, $r['ok'] ? 'ID number' : 'face and ID', $detail)) {
+                return $stop;
+            }
+            return response()->json(['error' => $r['ok'] ? $mismatch : $r['message']], 422);
         }
         return $this->finishLogin($request, $user, ' (password, face and ID verified)');
     }
