@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\Appointment;
 use App\Models\Service;
+use App\Models\ShopClosure;
 use App\Models\Staff;
 use App\Models\StaffAbsence;
 use Carbon\Carbon;
@@ -59,6 +60,12 @@ class Availability
         return true;
     }
 
+    // Is the whole shop closed on this date (holiday etc.)? Nobody can book a closed date.
+    public static function isClosed(string $date): bool
+    {
+        return ShopClosure::where('closed_date', $date)->exists();
+    }
+
     // Ids of barbers marked absent on this date.
     public static function absentIds(string $date): array
     {
@@ -96,6 +103,9 @@ class Availability
      */
     public static function pickBarber(int $serviceId, string $date, int $start, int $duration, ?int $ignoreId = null, ?int $preferId = null): ?Staff
     {
+        if (self::isClosed($date)) {
+            return null;
+        }
         $absent = self::absentIds($date);
         $ids = Staff::where('active', true)->pluck('id')->shuffle()->values();   // random order
         if ($preferId !== null) {
@@ -116,6 +126,9 @@ class Availability
      */
     public static function slots($serviceId, string $date, bool $allowPast = false, ?int $ignoreId = null): array
     {
+        if (self::isClosed($date)) {
+            return [];
+        }
         $service = Service::where('active', true)->find($serviceId);
         if (!$service) {
             return [];

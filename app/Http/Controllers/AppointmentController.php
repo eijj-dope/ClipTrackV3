@@ -8,6 +8,7 @@ use App\Models\Client;
 use App\Models\Service;
 use App\Models\Staff;
 use App\Support\Availability;
+use App\Support\Deposit;
 use App\Support\Notifier;
 use App\Support\Phone;
 use Carbon\Carbon;
@@ -37,6 +38,13 @@ class AppointmentController extends Controller
             'price' => (float) ($a->service->price ?? 0),
             'duration' => (int) ($a->service->duration_min ?? 0),
             'staffName' => $a->staff->name ?? '',
+            'depositAmount' => (float) ($a->deposit_amount ?? 0),
+            'depositPaid' => $a->deposit_paid_at !== null,
+            'depositRef' => $a->deposit_ref,
+            // Cancelled after the client paid: the downpayment must be sent back by GCash
+            'refundDue' => $a->status === 'cancelled' && $a->deposit_paid_at !== null && $a->deposit_refunded_at === null,
+            'refunded' => $a->deposit_refunded_at !== null,
+            'refundRef' => $a->deposit_refund_ref,
         ];
     }
 
@@ -112,6 +120,29 @@ class AppointmentController extends Controller
         return response()->json(null);
     }
 
+    // Does a client with the same name, mobile number OR email still have a pending or confirmed appointment?
+    private function hasOpenAppointment(array $d): bool
+    {
+        $name = mb_strtolower(trim(preg_replace('/\s+/', ' ', (string) ($d['name'] ?? ''))));
+        $phone = Phone::norm($d['contact'] ?? '');
+        $email = mb_strtolower(trim((string) ($d['email'] ?? '')));
+
+        $ids = Client::where(function ($q) use ($name, $phone, $email) {
+            if ($name !== '') {
+                $q->orWhereRaw('LOWER(TRIM(name)) = ?', [$name]);
+            }
+            if ($phone !== '') {
+                $q->orWhere('contact', $phone);
+            }
+            if ($email !== '') {
+                $q->orWhereRaw('LOWER(TRIM(email)) = ?', [$email]);
+            }
+        })->pluck('id');
+
+        return $ids->isNotEmpty()
+            && Appointment::whereIn('client_id', $ids)->whereIn('status', ['pending', 'confirmed'])->exists();
+    }
+
     /**
      * Shared by the public form and walk-ins:
      * checks the service, picks a barber AT RANDOM among the barbers who can take it (not absent, not on a day off,
@@ -132,6 +163,15 @@ class AppointmentController extends Controller
                 return ['error' => 'That time has already passed. Please pick a later time.', 'code' => 422];
             }
 
+            if (Availability::isClosed($d['date'])) {
+                return ['error' => 'The shop is closed on that date. Please pick another day.', 'code' => 422];
+            }
+            // One open booking per client: online requests are refused while the same client still has a booking
+            // that is not finished (waiting for confirmation or the downpayment, or confirmed but not yet completed / no-show).
+            if ($source === 'online' && $this->hasOpenAppointment($d)) {
+                $phone = trim((string) config('clipshop.phone'));
+                return ['error' => 'There is already an open appointment under this name, mobile number or email. Please wait until it is finished (or cancelled) before booking another one.' . ($phone !== '' ? ' You can call the shop at ' . $phone . '.' : ''), 'code' => 422];
+            }
             $staff = Availability::pickBarber($service->id, $d['date'], $start, $duration);
             if (!$staff) {
                 return ['error' => 'That time was just taken. Please pick another time.', 'code' => 409];
@@ -161,6 +201,8 @@ class AppointmentController extends Controller
                 'appt_time' => $d['time'],
                 'status' => $status,
                 'source' => $source,
+                // Online requests must pay the GCash downpayment first (walk-ins never do)
+                'deposit_amount' => $source === 'online' && Deposit::enabled() ? Deposit::settings()['amount'] : null,
             ]);
 
             return ['data' => [
@@ -183,9 +225,9 @@ class AppointmentController extends Controller
     public function storePublic(Request $request)
     {
         $v = Validator::make($request->all(), [
-            'name' => 'required|string|min:2|max:100',
+            'name' => ['required', 'string', 'min:2', 'max:50', "regex:/^[\pL\s'.\-]+$/u"],
             'contact' => 'required|string|max:30',
-            'email' => 'required|email|max:120',
+            'email' => 'required|email|max:100',
             'serviceId' => 'required|integer',
             'date' => 'required|date_format:Y-m-d',
             'time' => 'required|date_format:H:i',
@@ -218,6 +260,7 @@ class AppointmentController extends Controller
         if ($appt = Appointment::find($d['id'])) {
             Notifier::send($appt, 'received'); // text + email: "we got your request"
         }
+        $d['payment'] = Deposit::enabled() ? Deposit::instructions() : null;   // shown on the thank-you screen
         return response()->json($d, 201);
     }
 
@@ -225,9 +268,9 @@ class AppointmentController extends Controller
     public function storeWalkIn(Request $request)
     {
         $v = Validator::make($request->all(), [
-            'name' => 'required|string|min:2|max:100',
+            'name' => ['required', 'string', 'min:2', 'max:50', "regex:/^[\pL\s'.\-]+$/u"],
             'contact' => 'nullable|string|max:30',
-            'email' => 'nullable|email|max:120',
+            'email' => 'nullable|email|max:100',
             'serviceId' => 'required|integer',
             'date' => 'required|date_format:Y-m-d',
             'time' => 'required|date_format:H:i',
@@ -268,9 +311,13 @@ class AppointmentController extends Controller
         if (!$a) {
             return $this->fail('Appointment not found.', 404);
         }
+        if ($request->status === 'confirmed' && Deposit::isUnpaid($a)) {
+            return $this->fail('The downpayment has not been received yet. Mark it as received first, then confirm.', 422);
+        }
         $a->update(['status' => $request->status]);
         $who = Auth::user()->full_name;
-        AuditLog::record($who, $who . ' marked Appointment #' . $a->id . ' as ' . $request->status);
+        AuditLog::record($who, $who . ' marked Appointment #' . $a->id . ' as ' . $request->status
+            . ($request->status === 'cancelled' && $a->deposit_paid_at !== null && $a->deposit_refunded_at === null ? ' (downpayment refund due)' : ''));
         if (in_array($request->status, ['confirmed', 'cancelled'], true)) {
             Notifier::send($a, $request->status); // tell the client
         }
@@ -301,6 +348,9 @@ class AppointmentController extends Controller
             $duration = (int) $a->service->duration_min;
             $start = Availability::toMin($request->time);
 
+            if (Availability::isClosed($request->date)) {
+                return ['error' => 'The shop is closed on that date. Pick another day.', 'code' => 422];
+            }
             $staff = Availability::pickBarber($a->service_id, $request->date, $start, $duration, $a->id, (int) $a->staff_id);
             if (!$staff) {
                 return ['error' => 'That time is not available. Pick another.', 'code' => 409];
@@ -316,6 +366,62 @@ class AppointmentController extends Controller
         $who = Auth::user()->full_name;
         AuditLog::record($who, $who . ' rescheduled Appointment #' . $a->id . ' to ' . Carbon::parse($request->date . ' ' . $request->time)->format('D, M j, g:i A'));
         Notifier::send($a->refresh(), 'rescheduled');
+        return response()->json(['ok' => true]);
+    }
+
+    // Staff and admin: record that the GCash downpayment arrived ({ref}), or take it back ({paid:false}).
+    // Only a pending booking can change; after that, "Confirm" is allowed.
+    public function deposit(Request $request, $id)
+    {
+        $a = Appointment::find($id);
+        if (!$a) {
+            return $this->fail('Appointment not found.', 404);
+        }
+        if ((float) $a->deposit_amount <= 0) {
+            return $this->fail('This booking does not need a downpayment.', 422);
+        }
+        if ($a->status !== 'pending') {
+            return $this->fail('The downpayment can only be changed while the booking is pending.', 422);
+        }
+        $who = Auth::user()->full_name;
+
+        if ($request->has('paid') && !$request->boolean('paid')) {
+            $a->update(['deposit_paid_at' => null, 'deposit_ref' => null]);
+            AuditLog::record($who, $who . ' marked the downpayment of Appointment #' . $a->id . ' as NOT received');
+            return response()->json(['ok' => true, 'depositPaid' => false]);
+        }
+
+        $v = Validator::make($request->all(), ['ref' => ['required', 'string', 'regex:/^\d{6,20}$/']]);
+        if ($v->fails()) {
+            return $this->fail('Enter the GCash reference number (digits only, 6 to 20 digits).', 422);
+        }
+        $a->update(['deposit_paid_at' => now(), 'deposit_ref' => $request->ref]);
+        AuditLog::record($who, $who . ' marked the downpayment of Appointment #' . $a->id . ' as received (GCash ref ' . $request->ref . ')');
+        return response()->json(['ok' => true, 'depositPaid' => true]);
+    }
+
+    // Staff and admin: the cancelled booking's downpayment was sent back by GCash ({ref} = the GCash reference of the refund).
+    // The client gets an email saying so.
+    public function refund(Request $request, $id)
+    {
+        $a = Appointment::find($id);
+        if (!$a) {
+            return $this->fail('Appointment not found.', 404);
+        }
+        if ($a->status !== 'cancelled' || $a->deposit_paid_at === null) {
+            return $this->fail('There is no downpayment to refund for this booking.', 422);
+        }
+        if ($a->deposit_refunded_at !== null) {
+            return $this->fail('This downpayment was already marked as refunded.', 422);
+        }
+        $v = Validator::make($request->all(), ['ref' => ['required', 'string', 'regex:/^\d{6,20}$/']]);
+        if ($v->fails()) {
+            return $this->fail('Enter the GCash reference number of the refund (digits only, 6 to 20 digits).', 422);
+        }
+        $a->update(['deposit_refunded_at' => now(), 'deposit_refund_ref' => $request->ref]);
+        $who = Auth::user()->full_name;
+        AuditLog::record($who, $who . ' refunded the downpayment of Appointment #' . $a->id . ' (GCash ref ' . $request->ref . ')');
+        Notifier::send($a, 'refunded');
         return response()->json(['ok' => true]);
     }
 }

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Mail\PasswordResetMail;
+use App\Mail\SecurityAlertMail;
 use App\Models\AuditLog;
 use App\Models\BiometricProfile;
 use App\Models\User;
@@ -12,6 +13,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Validator;
 
@@ -20,7 +22,33 @@ class AuthController extends Controller
 {
     private function userData($u): array
     {
-        return ['id' => $u->id, 'username' => $u->username, 'role' => $u->role, 'name' => $u->full_name, 'email' => $u->email, 'staffId' => $u->staff_id];
+        return [
+            'id' => $u->id, 'username' => $u->username, 'role' => $u->role, 'name' => $u->full_name, 'email' => $u->email, 'staffId' => $u->staff_id,
+            // true while the account still has a starter password from the seeder: the page nags until it is changed
+            'defaultPassword' => Hash::check('admin123', $u->password) || Hash::check('staff123', $u->password),
+        ];
+    }
+
+    // Basic password rule for new passwords: 8+ characters with at least one letter and one number.
+    private function weakPassword(string $p): ?string
+    {
+        if (strlen($p) < 8 || !preg_match('/[A-Za-z]/', $p) || !preg_match('/\d/', $p)) {
+            return 'Use at least 8 characters, with at least one letter and one number.';
+        }
+        return null;
+    }
+
+    // Tells the account's recovery email that something changed (best effort, never breaks the request).
+    private function alert(?string $to, string $name, string $what): void
+    {
+        if (!$to) {
+            return;
+        }
+        try {
+            Mail::to($to)->send(new SecurityAlertMail($name, $what));
+        } catch (\Throwable $e) {
+            report($e);
+        }
     }
 
     // Step 1: username + password.
@@ -33,9 +61,22 @@ class AuthController extends Controller
             'password' => (string) $request->input('password'),
         ];
         $request->session()->forget('bio_pending');
-        if (!Auth::validate($credentials)) {
-            return response()->json(['error' => 'Wrong username or password.'], 401);
+
+        // Lockout: 5 wrong passwords for the same username from the same device = locked for 15 minutes.
+        $lockKey = 'login:' . $credentials['username'] . '|' . $request->ip();
+        if (RateLimiter::tooManyAttempts($lockKey, 5)) {
+            $mins = max(1, (int) ceil(RateLimiter::availableIn($lockKey) / 60));
+            return response()->json(['error' => 'Too many wrong tries. Please wait ' . $mins . ' minute' . ($mins === 1 ? '' : 's') . ' and try again, or use "Forgot password?".', 'locked' => true], 429);
         }
+        if (!Auth::validate($credentials)) {
+            RateLimiter::hit($lockKey, 900);
+            $left = max(0, 5 - RateLimiter::attempts($lockKey));
+            if ($left === 0 && ($u = User::where('username', $credentials['username'])->first())) {
+                AuditLog::record($u->full_name, 'Login for ' . $u->full_name . ' locked for 15 minutes after 5 wrong passwords');
+            }
+            return response()->json(['error' => 'Wrong username or password.' . ($left > 0 && $left <= 2 ? ' ' . $left . ' ' . ($left === 1 ? 'try' : 'tries') . ' left before the login is locked for 15 minutes.' : '')], 401);
+        }
+        RateLimiter::clear($lockKey);
         $user = User::where('username', $credentials['username'])->first();
 
         if (config('clipshop.biometric_login') && $user->biometric) {
@@ -157,10 +198,13 @@ class AuthController extends Controller
     {
         $v = Validator::make($request->all(), [
             'current' => 'required|string',
-            'password' => 'required|string|min:6|max:100',
+            'password' => 'required|string|max:100',
         ]);
         if ($v->fails()) {
             return response()->json(['error' => $v->errors()->first()], 422);
+        }
+        if ($weak = $this->weakPassword((string) $request->password)) {
+            return response()->json(['error' => $weak], 422);
         }
         $u = Auth::user();
         if (!Hash::check($request->current, $u->password)) {
@@ -169,6 +213,7 @@ class AuthController extends Controller
         $u->password = $request->password; // hashed automatically by the User model
         $u->save();
         AuditLog::record($u->full_name, $u->full_name . ' changed their password');
+        $this->alert($u->email, $u->full_name, 'the password of your ClipTrack account was changed.');
         return response()->json(['ok' => true]);
     }
 
@@ -232,10 +277,13 @@ class AuthController extends Controller
     {
         $v = Validator::make($request->all(), [
             'token' => 'required|string',
-            'password' => 'required|string|min:6|max:100',
+            'password' => 'required|string|max:100',
         ]);
         if ($v->fails()) {
             return response()->json(['error' => $v->errors()->first()], 422);
+        }
+        if ($weak = $this->weakPassword((string) $request->password)) {
+            return response()->json(['error' => $weak], 422);
         }
         $row = $this->resetRow((string) $request->token);
         $user = $row ? User::find($row->user_id) : null;
@@ -246,6 +294,7 @@ class AuthController extends Controller
         $user->save();
         DB::table('account_password_resets')->where('user_id', $user->id)->delete();   // the link works only once
         AuditLog::record($user->full_name, $user->full_name . ' reset their password with the email link');
+        $this->alert($user->email, $user->full_name, 'the password of your ClipTrack account was reset with the "Forgot password?" link.');
         return response()->json(['ok' => true]);
     }
 
@@ -263,8 +312,12 @@ class AuthController extends Controller
         if (!Hash::check($request->current, $u->password)) {
             return response()->json(['error' => 'Your current password is incorrect.'], 422);
         }
+        $old = $u->email;
         $u->email = strtolower(trim($request->email));
         $u->save();
+        if ($old && $old !== $u->email) {
+            $this->alert($old, $u->full_name, 'the recovery email of your ClipTrack account was changed to ' . $u->email . '.');
+        }
         AuditLog::record($u->full_name, $u->full_name . ' updated their recovery email');
         return response()->json(['ok' => true, 'email' => $u->email]);
     }

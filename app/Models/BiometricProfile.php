@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\FaceMatcher;
 use Illuminate\Database\Eloquent\Model;
 
 // A staff/admin member's registered face and ID. Everything sensitive is encrypted at rest (see casts).
@@ -20,6 +21,14 @@ class BiometricProfile extends Model
             'id_image' => 'encrypted',
             'enrolled_at' => 'datetime',
         ];
+    }
+
+    // False for a face registered with the older system (128 numbers per face): it cannot be compared any more
+    // and the person has to register again. Until then they log in with the password only.
+    public function isCurrent(): bool
+    {
+        $faces = $this->face_descriptors;
+        return is_array($faces) && isset($faces[0]) && is_array($faces[0]) && count($faces[0]) >= FaceMatcher::MIN_LEN;
     }
 
     public function user()

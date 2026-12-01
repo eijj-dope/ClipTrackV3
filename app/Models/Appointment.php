@@ -6,11 +6,11 @@ use Illuminate\Database\Eloquent\Model;
 
 class Appointment extends Model
 {
-    protected $fillable = ['client_id', 'service_id', 'staff_id', 'appt_date', 'appt_time', 'status', 'source', 'reminder_sent_at'];
+    protected $fillable = ['client_id', 'service_id', 'staff_id', 'appt_date', 'appt_time', 'status', 'source', 'reminder_sent_at', 'deposit_amount', 'deposit_paid_at', 'deposit_ref', 'deposit_refunded_at', 'deposit_refund_ref'];
 
     protected function casts(): array
     {
-        return ['price' => 'decimal:2'];
+        return ['price' => 'decimal:2', 'deposit_amount' => 'decimal:2', 'deposit_paid_at' => 'datetime', 'deposit_refunded_at' => 'datetime'];
     }
 
     // Sales = completed visits. The price is saved the moment a visit becomes "completed" (so later price changes do

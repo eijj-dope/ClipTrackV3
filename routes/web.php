@@ -4,6 +4,7 @@ use App\Http\Controllers\AnalyticsController;
 use App\Http\Controllers\AppointmentController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\AuthController;
+use App\Http\Controllers\ClosureController;
 use App\Http\Controllers\ClientController;
 use App\Http\Controllers\FeedbackController;
 use App\Http\Controllers\GalleryController;
@@ -32,6 +33,7 @@ Route::prefix('api')->group(function () {
     // Public (no login): the landing page and booking form use these
     Route::get('/services', [ServiceController::class, 'index']);
     Route::get('/staff', [StaffController::class, 'index']);
+    Route::get('/closures', [ClosureController::class, 'index']);
     Route::get('/site', [SiteController::class, 'show']);
     Route::get('/gallery', [GalleryController::class, 'index']);
     Route::get('/gallery/{id}/image', [GalleryController::class, 'image'])->whereNumber('id');
@@ -66,6 +68,8 @@ Route::prefix('api')->group(function () {
         Route::get('/appointments', [AppointmentController::class, 'index']);
         Route::post('/appointments/walk-in', [AppointmentController::class, 'storeWalkIn']);
         Route::patch('/appointments/{id}/status', [AppointmentController::class, 'updateStatus']);
+        Route::patch('/appointments/{id}/deposit', [AppointmentController::class, 'deposit']);
+        Route::patch('/appointments/{id}/refund', [AppointmentController::class, 'refund']);
         Route::patch('/appointments/{id}/reschedule', [AppointmentController::class, 'reschedule']);
         Route::get('/clients', [ClientController::class, 'index']);
         Route::get('/clients/{id}/history', [ClientController::class, 'history']);
@@ -80,6 +84,8 @@ Route::prefix('api')->group(function () {
         Route::get('/staff/absences', [StaffController::class, 'absences']);
         Route::post('/staff/{id}/absences', [StaffController::class, 'addAbsence'])->whereNumber('id');
         Route::delete('/staff/absences/{id}', [StaffController::class, 'removeAbsence'])->whereNumber('id');
+        Route::post('/closures', [ClosureController::class, 'store']);
+        Route::delete('/closures/{id}', [ClosureController::class, 'destroy'])->whereNumber('id');
         Route::put('/site', [SiteController::class, 'update']);
         Route::delete('/site', [SiteController::class, 'reset']);
         Route::get('/gallery/admin', [GalleryController::class, 'adminIndex']);
@@ -94,6 +100,7 @@ Route::prefix('api')->group(function () {
         Route::get('/security/accounts', [SecurityController::class, 'accounts']);
         Route::delete('/security/{id}', [SecurityController::class, 'reset'])->whereNumber('id');
         Route::get('/audit', [AuditController::class, 'index']);
+        Route::get('/audit/search', [AuditController::class, 'search']);
         Route::get('/notifications', [NotificationController::class, 'index']);
         Route::post('/notifications/test', [NotificationController::class, 'test']);
     });

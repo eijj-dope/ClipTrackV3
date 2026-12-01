@@ -13,6 +13,8 @@ class SiteSetting extends Model
     public const FIELDS = [
         // Shop
         'shopName' => 80, 'phone' => 40, 'address' => 160, 'mapQuery' => 200,
+        // GCash downpayment (see App\Support\Deposit)
+        'gcashNumber' => 11, 'gcashName' => 60, 'downpayment' => 6,
         // Top of the landing page
         'headline' => 120, 'intro' => 500, 'bookLabel' => 40, 'seeServicesLabel' => 40, 'finePrint' => 160,
         // Section headings
@@ -25,6 +27,7 @@ class SiteSetting extends Model
         'step2Title' => 40, 'step2Text' => 160,
         'step3Title' => 40, 'step3Text' => 160,
         'visitTitle' => 80,
+        'aboutTitle' => 80, 'aboutText' => 900,
         'ctaTitle' => 120, 'ctaText' => 200,
         // Booking form
         'bookTitle' => 80, 'bookIntro' => 300,

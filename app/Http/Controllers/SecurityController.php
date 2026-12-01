@@ -26,8 +26,9 @@ class SecurityController extends Controller
 
     private function statusFor(?BiometricProfile $p): array
     {
-        if (!$p) {
-            return ['enrolled' => false, 'idTypes' => self::ID_TYPES, 'enabled' => (bool) config('clipshop.biometric_login')];
+        if (!$p || !$p->isCurrent()) {
+            // 'outdated' = registered with the older face system, must be registered again
+            return ['enrolled' => false, 'outdated' => (bool) $p, 'idTypes' => self::ID_TYPES, 'enabled' => (bool) config('clipshop.biometric_login')];
         }
         return [
             'enrolled' => true,
@@ -76,7 +77,7 @@ class SecurityController extends Controller
         // All scans must be the same person
         foreach ($faces as $i => $a) {
             foreach ($faces as $j => $b) {
-                if ($j > $i && FaceMatcher::distance($a, $b) > 0.55) {
+                if ($j > $i && FaceMatcher::similarity($a, $b) < 0.60) {
                     return response()->json(['error' => 'The face scans did not look like the same person. Please scan again.'], 422);
                 }
             }
@@ -87,7 +88,7 @@ class SecurityController extends Controller
         if (!$idDesc) {
             return response()->json(['error' => 'No face was found on the ID photo. Please upload a clearer photo.'], 422);
         }
-        if (FaceMatcher::minDistance($faces, $idDesc) > FaceMatcher::FACE_ID_MAX) {
+        if (FaceMatcher::maxSimilarity($faces, $idDesc) < FaceMatcher::faceIdMin()) {
             return response()->json(['error' => 'The face on the ID does not match the face you scanned. Please use your own ID.'], 422);
         }
 
@@ -123,6 +124,21 @@ class SecurityController extends Controller
         );
         AuditLog::record($user->full_name, $user->full_name . ' registered their face and ID');
         return response()->json($this->statusFor($user->fresh()->biometric));
+    }
+
+    // "Test my face scan": how well a live scan matches the registered face (nothing is saved, nobody is logged in or out).
+    public function test(Request $request)
+    {
+        $bio = Auth::user()->biometric;
+        if (!$bio || !$bio->isCurrent()) {
+            return response()->json(['error' => 'Register your face first.'], 422);
+        }
+        $live = FaceMatcher::parse($request->input('descriptor'));
+        if (!$live) {
+            return response()->json(['error' => 'No face was read. Please try again.'], 422);
+        }
+        $sim = FaceMatcher::maxSimilarity($bio->face_descriptors, $live);
+        return response()->json(['similarity' => $sim, 'needed' => FaceMatcher::faceMin(), 'passed' => $sim >= FaceMatcher::faceMin()]);
     }
 
     // Remove my own face and ID

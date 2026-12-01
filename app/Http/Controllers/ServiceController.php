@@ -20,7 +20,7 @@ class ServiceController extends Controller
     private function check(Request $request)
     {
         return Validator::make($request->all(), [
-            'name' => 'required|string|max:100',
+            'name' => 'required|string|max:60',
             'price' => 'required|numeric|min:0',
             'duration' => 'required|integer|min:5|max:480',
         ]);

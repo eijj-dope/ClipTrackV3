@@ -34,6 +34,8 @@ var TEXT_DEFAULTS={
   step2Title:'Send',step2Text:'Your request with your name, mobile number, and email.',
   step3Title:'Show up',step3Text:'Once the shop confirms. You pay in cash.',
   visitTitle:'Come say hello',
+  aboutTitle:'About us',
+  aboutText:'We are a neighborhood barbershop built around clean cuts, fair prices and a relaxed time in the chair.\n\nOur barbers take turns, so whoever is free at your time takes care of you. Book online in about a minute and we will confirm your slot. Walk-ins are always welcome.',
   ctaTitle:'Ready for a fresh cut? We would love to see you.',ctaText:'Pick a time that works for you. It only takes a minute.',
   bookTitle:"Let's get you booked in",bookIntro:'No account needed. Tell us a little about you, choose a service, and pick a time that suits you.',
   formDetailsTitle:'Your details',formServiceTitle:'Service',formTimeTitle:'Pick a time',
@@ -170,7 +172,7 @@ var validPhone=function(v){return /^09\d{9}$/.test(normPhone(v));};
 var validEmail=function(v){return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v||'').trim());};
 
 /* ---------- Data (loaded from the server) ---------- */
-var db={services:[],staff:[],absences:[],clients:[],appointments:[],audit:[],messages:{mode:{},items:[]},gallery:[],galleryAll:[],security:null,secAccounts:[],feedback:{average:0,count:0,items:[]},fbAdmin:{stats:{},items:[]}};
+var db={services:[],staff:[],absences:[],closures:[],clients:[],appointments:[],audit:[],messages:{mode:{},items:[]},gallery:[],galleryAll:[],security:null,secAccounts:[],feedback:{average:0,count:0,items:[]},fbAdmin:{stats:{},items:[]}};
 var session=null;
 var ui={mode:'landing',view:'dashboard',done:null,preview:false};
 var filt={q:'',date:'',status:'',staff:''};
@@ -193,7 +195,7 @@ function redrawList(key){
   else if(key==='cli')renderClientTable();
   else if(key==='svc')viewServices();
   else if(key==='msg')viewMessages();
-  else if(key==='aud')viewAudit();
+  else if(key==='aud')renderActivity();
   else if(key==='gal')viewGallery();
   else if(key==='sec')viewSecurity();
   else if(key==='fbm')viewFeedback();
@@ -219,7 +221,7 @@ var sched={date:todayISO()};
 // All ids are kept as text so they compare cleanly with form values.
 var normService=function(s){return {id:String(s.id),name:s.name,price:Number(s.price),duration:Number(s.duration),active:s.active!==false};};
 var normStaff=function(s){return {id:String(s.id),name:s.name,start:s.start,end:s.end,days:(s.days||[]).map(Number),services:(s.services||[]).map(String)};};
-var normApt=function(a){return {id:Number(a.id),clientId:String(a.clientId),serviceId:String(a.serviceId),staffId:String(a.staffId),date:a.date,time:a.time,status:a.status,source:a.source,clientName:a.clientName||'',contact:a.contact||'',email:a.email||'',serviceName:a.serviceName||'',price:Number(a.price||0),duration:Number(a.duration||30),staffName:a.staffName||''};};
+var normApt=function(a){return {id:Number(a.id),clientId:String(a.clientId),serviceId:String(a.serviceId),staffId:String(a.staffId),date:a.date,time:a.time,status:a.status,source:a.source,clientName:a.clientName||'',contact:a.contact||'',email:a.email||'',serviceName:a.serviceName||'',price:Number(a.price||0),duration:Number(a.duration||30),staffName:a.staffName||'',depositAmount:Number(a.depositAmount||0),depositPaid:!!a.depositPaid,depositRef:a.depositRef||'',refundDue:!!a.refundDue,refunded:!!a.refunded,refundRef:a.refundRef||''};};
 var normClient=function(c){return {id:String(c.id),name:c.name,contact:c.contact||'',email:c.email||'',visits:Number(c.visits||0),lastVisit:c.lastVisit||'',fav:c.favorites||[]};};
 
 var svc=function(id){return db.services.find(function(s){return s.id===String(id);})||{id:String(id),name:'(removed)',price:0,duration:30,active:false};};
@@ -228,12 +230,13 @@ var apt=function(id){return db.appointments.find(function(a){return a.id===Numbe
 var activeServices=function(){return db.services.filter(function(s){return s.active;});};
 
 function loadPublic(){
-  return Promise.all([api.get('/services'),api.get('/staff'),api.get('/site').catch(function(){return {};}),api.get('/gallery').catch(function(){return [];}),api.get('/feedback/public').catch(function(){return {average:0,count:0,items:[]};})]).then(function(r){
+  return Promise.all([api.get('/services'),api.get('/staff'),api.get('/site').catch(function(){return {};}),api.get('/gallery').catch(function(){return [];}),api.get('/feedback/public').catch(function(){return {average:0,count:0,items:[]};}),api.get('/closures').catch(function(){return [];})]).then(function(r){
     db.services=r[0].map(normService);
     db.staff=r[1].map(normStaff);
     applySite((r[2]&&r[2].settings)||{});
     db.gallery=Array.isArray(r[3])?r[3]:[];
     db.feedback=r[4]||{average:0,count:0,items:[]};
+    db.closures=Array.isArray(r[5])?r[5]:[];
   });
 }
 function loadStaffData(){
@@ -276,9 +279,18 @@ function fetchSlots(p){
   if(p.ignoreId)q+='&ignoreId='+encodeURIComponent(p.ignoreId);
   return api.get(q);
 }
+// Is the whole shop closed on this date? (set by the admin on the Staff and hours page)
+function closedOn(date){return (db.closures||[]).filter(function(c){return c.date===date;})[0]||null;}
+function closedNoteHtml(){
+  var list=(db.closures||[]).filter(function(c){return c.date<=addDays(todayISO(),90);}).slice(0,5);
+  if(!list.length)return '';
+  return '<p class="hint" style="margin-top:8px">We are closed on: '+list.map(function(c){return esc(fmtDate(c.date))+(c.reason?' ('+esc(c.reason)+')':'');}).join(', ')+'.</p>';
+}
 function renderSlots(el,params,selected,onPick){
   el._tok=(el._tok||0)+1;var tok=el._tok;el.onclick=null;
   if(!params.serviceId||!params.date){el.innerHTML='<p class="hint">Choose a service and date to see open times.</p>';return;}
+  var cl=closedOn(params.date);
+  if(cl){el.innerHTML='<p class="empty">The shop is closed on this date'+(cl.reason?' ('+esc(cl.reason)+')':'')+'. Please pick another day.</p>';return;}
   el.innerHTML='<p class="hint">Loading open times...</p>';
   fetchSlots(params).then(function(list){
     if(el._tok!==tok)return;
@@ -317,13 +329,44 @@ function render(){
 function renderTop(){
   var n=$('#topnav');
   var fl=$('#footLogin');if(fl)fl.style.display=session?'none':'';
+  var items;
   if(session&&ui.mode!=='app'){
-    n.innerHTML='<button class="btn ghost'+(ui.mode==='landing'?' cur':'')+'" data-top="home">Home</button><button class="btn ghost'+(ui.mode==='public'?' cur':'')+'" data-top="book">'+esc(SITE.bookLabel)+'</button><button class="btn primary" data-top="back">Back to dashboard</button>';
+    items='<button class="btn ghost'+(ui.mode==='landing'?' cur':'')+'" data-top="home">Home</button><button class="btn ghost" data-top="about">About</button><button class="btn ghost'+(ui.mode==='public'?' cur':'')+'" data-top="book">'+esc(SITE.bookLabel)+'</button><button class="btn primary" data-top="back">Back to dashboard</button>';
   }else if(session){
-    n.innerHTML='<span class="who">'+esc(session.name)+'<em>'+(session.role==='admin'?'Admin':'Staff')+'</em></span><button class="btn ghost" data-top="pw">Account</button><button class="btn ghost" data-top="logout">Log out</button>';
+    items='<span class="who">'+esc(session.name)+'<em>'+(session.role==='admin'?'Admin':'Staff')+'</em></span><button class="btn ghost" data-top="pw">Account</button><button class="btn ghost" data-top="logout">Log out</button>';
   }else{
-    n.innerHTML='<button class="btn ghost'+(ui.mode==='landing'?' cur':'')+'" data-top="home">Home</button><button class="btn ghost'+(ui.mode==='public'?' cur':'')+'" data-top="book">'+esc(SITE.bookLabel)+'</button>';
+    items='<button class="btn ghost'+(ui.mode==='landing'?' cur':'')+'" data-top="home">Home</button><button class="btn ghost" data-top="about">About</button><button class="btn ghost'+(ui.mode==='public'?' cur':'')+'" data-top="book">'+esc(SITE.bookLabel)+'</button>';
   }
+  n.innerHTML=items;
+  // Staff pages: a three-line button at the left of the header shows and hides the side menu
+  var bar=document.querySelector('.top .bar'),sb=$('#sideBtn');
+  if(!sb&&bar){
+    sb=document.createElement('button');
+    sb.id='sideBtn';sb.type='button';sb.className='menu-btn side-toggle';
+    sb.setAttribute('aria-label','Menu');sb.setAttribute('aria-controls','sideNav');
+    sb.innerHTML='<span></span><span></span><span></span>';
+    bar.insertBefore(sb,bar.firstChild);
+  }
+  if(sb){sb.hidden=!(session&&ui.mode==='app');}
+}
+// Side menu (Dashboard, Appointments, ...): open on a computer, hidden behind the three-line button on a phone.
+function isMobile(){return window.matchMedia('(max-width:900px)').matches;}
+function sideIsOpen(){return isMobile()?!!ui.sideMob:ui.sideDesk!==false;}
+function syncSide(){
+  var sh=document.querySelector('.shell'),b=$('#sideBtn'),o=sideIsOpen();
+  if(sh)sh.classList.toggle('side-open',o);
+  if(b)b.setAttribute('aria-expanded',o?'true':'false');
+}
+function toggleSide(open){
+  if(isMobile())ui.sideMob=open;
+  else{ui.sideDesk=open;try{localStorage.setItem('ct_side',open?'1':'0');}catch(e){}}
+  syncSide();
+}
+// After the landing page is drawn: jump to the section the person asked for (About)
+function scrollToSection(){
+  var id=ui.scrollTo;if(!id)return;
+  ui.scrollTo='';
+  setTimeout(function(){var el=document.getElementById(id);if(el)el.scrollIntoView({behavior:'smooth',block:'start'});},60);
 }
 
 /* ---------- Landing page ---------- */
@@ -340,6 +383,20 @@ function renderLanding(){
     if(ui.mode!=='landing')return;
     drawLanding(nx);
   });
+}
+// The About section: the shop's story (the admin writes it on the Website page) and a few facts from the shop's own data.
+function aboutHtml(svs){
+  var t=String(SITE.aboutText||'').trim();
+  if(!t)return '';
+  var paras=t.split(/\n+/).map(function(x){return x.trim();}).filter(Boolean).map(function(x){return '<p>'+esc(x)+'</p>';}).join('');
+  var facts=[];
+  if(db.staff.length)facts.push([String(db.staff.length),db.staff.length===1?'Barber':'Barbers']);
+  if(svs.length){
+    facts.push([String(svs.length),svs.length===1?'Service':'Services']);
+    facts.push([peso(Math.min.apply(null,svs.map(function(x){return x.price;}))),'Starting price']);
+  }
+  return '<section class="block about" id="about"><h2>'+esc(SITE.aboutTitle)+'</h2><div class="about-text">'+paras+'</div>'+
+    (facts.length?'<div class="about-facts">'+facts.map(function(f){return '<div><b>'+esc(f[0])+'</b><span>'+f[1]+'</span></div>';}).join('')+'</div>':'')+'</section>';
 }
 // The photo gallery that sits under the headline (the admin manages it on the Gallery page).
 function galleryHtml(){
@@ -370,6 +427,7 @@ function drawLanding(nx){
   $('#main').innerHTML='<div class="wrap landing">'+
   '<section class="hero"><span class="pill"><i></i>'+pill+'</span><h1>'+esc(SITE.headline)+'</h1>'+(SITE.intro?'<p class="lead">'+esc(SITE.intro)+'</p>':'')+'<div class="hero-act"><button class="btn primary big" data-top="book">'+book+'</button><a class="btn big" href="#services">'+esc(SITE.seeServicesLabel)+'</a></div>'+(SITE.finePrint?'<p class="fine">'+esc(SITE.finePrint)+'</p>':'')+'</section>'+
   galleryHtml()+
+  aboutHtml(svs)+
   '<section class="block" id="services"><h2>'+esc(SITE.servicesTitle)+'</h2>'+sub(SITE.servicesSub)+svcHtml+'</section>'+
   '<section class="block"><h2>'+esc(SITE.teamTitle)+'</h2>'+sub(SITE.teamSub)+'<div class="barbers">'+db.staff.map(function(s){return '<div class="barber"><div class="avatar" aria-hidden="true">'+esc(s.name.charAt(0))+'</div><h3>'+esc(s.name)+'</h3><p class="muted">'+dayText(s.days)+', '+fmtTime(s.start)+' to '+fmtTime(s.end)+'</p><p style="margin-top:10px">'+esc(s.services.map(function(id){return svc(id).name;}).join(', '))+'</p></div>';}).join('')+'</div></section>'+
   reviewsHtml()+
@@ -377,6 +435,7 @@ function drawLanding(nx){
   '<section class="block"><h2>'+esc(SITE.visitTitle)+'</h2><div class="visit'+(mapSrc()?'':' no-map')+'"><div class="info"><dl><dt>Open</dt><dd>'+esc(hours)+'</dd>'+(SITE.address?'<dt>Address</dt><dd>'+esc(SITE.address)+'</dd>':'')+(SITE.phone?'<dt>Phone</dt><dd>'+esc(SITE.phone)+'</dd>':'')+'</dl>'+directionsHtml()+'</div>'+mapBoxHtml()+'</div></section>'+
   '<section class="cta"><h2>'+esc(SITE.ctaTitle)+'</h2>'+(SITE.ctaText?'<p>'+esc(SITE.ctaText)+'</p>':'')+'<button class="btn primary big" data-top="book">'+book+'</button></section>'+
   '</div>';
+  scrollToSection();
 }
 
 /* ---------- Photo viewer (lightbox) ---------- */
@@ -393,6 +452,34 @@ function lbShow(i){
 }
 function openLightbox(i){var d=$('#lightbox');if(!d.open)d.showModal();lbShow(i);}
 
+/* ---------- Input limits ---------- */
+// An input with data-only="..." removes characters that are not allowed, as the person types or pastes.
+//   digits = numbers only | name = letters, spaces, ' . - | email = no spaces
+// maxlength on the input stops it from getting too long.
+var CLEAN={
+  digits:function(v){return v.replace(/\D/g,'');},
+  name:function(v){return v.replace(/[^\p{L}\s'.\-]/gu,'').replace(/\s{2,}/g,' ');},
+  email:function(v){return v.replace(/\s/g,'');}
+};
+document.addEventListener('input',function(e){
+  var el=e.target,k=el&&el.dataset?el.dataset.only:'';
+  if(!k||!CLEAN[k])return;
+  var c=CLEAN[k](el.value);
+  if(c!==el.value)el.value=c;
+});
+// Field attributes used in the forms below
+var A_NAME=' maxlength="50" data-only="name"';
+var A_PHONE=' inputmode="numeric" maxlength="11" data-only="digits"';
+var A_EMAIL=' maxlength="100" data-only="email"';
+
+// Shown after booking when a GCash downpayment is needed.
+function payBox(p,id){
+  return '<div class="back" style="margin-top:16px;background:#E9F3FB;border:1px solid #BCD8EE"><strong>Pay the '+peso(p.amount)+' downpayment by GCash to hold your slot</strong>'+
+  '<p style="margin:6px 0 0">GCash number: <strong>'+esc(p.number)+'</strong>'+(p.name?'<br>Account name: <strong>'+esc(p.name)+'</strong>':'')+'</p>'+
+  (p.qrUrl?'<p style="text-align:center;margin:12px 0 4px"><img src="'+esc(p.qrUrl)+'" alt="GCash QR code" style="width:200px;max-width:100%;height:auto;border-radius:8px;background:#fff" onerror="this.parentNode.style.display=\'none\'"></p>':'')+
+  '<p class="muted" style="margin:8px 0 0">The shop confirms your booking after it receives the payment. Keep your GCash reference number. We also sent these details to your email (reference #'+id+').</p></div>';
+}
+
 /* ---------- Public booking ---------- */
 var bk={serviceId:'',date:'',time:''};
 function renderBooking(){
@@ -400,6 +487,7 @@ function renderBooking(){
     var r=ui.done,sv=svc(r.serviceId);
     $('#main').innerHTML='<section class="wrap"><div class="card done" style="max-width:620px"><h2>'+esc(SITE.doneTitle)+'</h2><p>'+esc(SITE.doneText).replace('{name}',esc(String(r.clientName).split(' ')[0]))+'</p><div class="ref">Reference #'+r.id+'</div>'+
     '<dl style="margin:0;display:grid;grid-template-columns:auto 1fr;gap:8px 16px"><dt class="muted">Service</dt><dd style="margin:0">'+esc(sv.name)+' ('+peso(sv.price)+')</dd><dt class="muted">Barber</dt><dd style="margin:0">'+esc(r.staffName)+'</dd>'+(r.email?'<dt class="muted">Email</dt><dd style="margin:0">'+esc(r.email)+'</dd>':'')+'<dt class="muted">When</dt><dd style="margin:0">'+fmtDate(r.date)+', '+fmtTime(r.time)+'</dd><dt class="muted">Status</dt><dd style="margin:0">'+badge('pending')+'</dd></dl>'+
+    (r.payment?payBox(r.payment,r.id):'')+
     (r.returning?'<div class="back">Welcome back. We found your profile and linked this booking to your visit history ('+r.prevVisits+' previous visit'+(r.prevVisits===1?'':'s')+').</div>':'<div class="back">A new client profile was created for you.</div>')+
     '<div style="margin-top:18px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn primary" id="again">Request another appointment</button><button class="btn" id="home">Back to home</button></div></div></section>';
     $('#again').onclick=function(){ui.done=null;renderBooking();};
@@ -409,9 +497,9 @@ function renderBooking(){
   bk={serviceId:'',date:todayISO(),time:''};
   $('#main').innerHTML='<section class="wrap"><div class="intro"><h1>'+esc(SITE.bookTitle)+'</h1>'+(SITE.bookIntro?'<p>'+esc(SITE.bookIntro)+'</p>':'')+'</div>'+
   '<div class="book-grid"><form id="bookForm" class="card" novalidate>'+
-  '<div class="fsec"><h3><span class="num">1</span>'+esc(SITE.formDetailsTitle)+'</h3><div class="row2"><label>'+esc(SITE.labelName)+'<input id="bName" autocomplete="name" placeholder="'+esc(SITE.placeholderName)+'"></label><label>'+esc(SITE.labelPhone)+'<input id="bPhone" inputmode="tel" autocomplete="tel" placeholder="'+esc(SITE.placeholderPhone)+'"></label></div><label>'+esc(SITE.labelEmail)+'<input id="bEmail" type="email" inputmode="email" autocomplete="email" placeholder="'+esc(SITE.placeholderEmail)+'"></label></div>'+
+  '<div class="fsec"><h3><span class="num">1</span>'+esc(SITE.formDetailsTitle)+'</h3><div class="row2"><label>'+esc(SITE.labelName)+'<input id="bName" autocomplete="name"'+A_NAME+' placeholder="'+esc(SITE.placeholderName)+'"></label><label>'+esc(SITE.labelPhone)+'<input id="bPhone" autocomplete="tel"'+A_PHONE+' placeholder="'+esc(SITE.placeholderPhone)+'"></label></div><label>'+esc(SITE.labelEmail)+'<input id="bEmail" type="email" inputmode="email" autocomplete="email"'+A_EMAIL+' placeholder="'+esc(SITE.placeholderEmail)+'"></label></div>'+
   '<div class="fsec"><h3><span class="num">2</span>'+esc(SITE.formServiceTitle)+'</h3><label>'+esc(SITE.labelService)+'<select id="bService"></select></label></div>'+
-  '<div class="fsec"><h3><span class="num">3</span>'+esc(SITE.formTimeTitle)+'</h3><label>'+esc(SITE.labelDate)+'<input type="date" id="bDate"></label><fieldset><legend>'+esc(SITE.labelTimes)+'</legend><div id="bSlots" class="slots"></div></fieldset></div>'+
+  '<div class="fsec"><h3><span class="num">3</span>'+esc(SITE.formTimeTitle)+'</h3><label>'+esc(SITE.labelDate)+'<input type="date" id="bDate"></label>'+closedNoteHtml()+'<fieldset><legend>'+esc(SITE.labelTimes)+'</legend><div id="bSlots" class="slots"></div></fieldset></div>'+
   '<p id="bErr" class="err" role="alert"></p>'+
   '<button class="btn primary big" type="submit">'+esc(SITE.bookButton)+'</button></form>'+
   '<aside class="card sum" id="bSum"></aside></div></section>';
@@ -490,8 +578,9 @@ function loginFx(){
 function renderLogin(){
   // 3D barber pole next to the form (pure CSS, see "Login 3D" in style.css) + a card that tilts toward the mouse.
   var faces='<i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i><i style="--i:3"></i><i style="--i:4"></i><i style="--i:5"></i><i style="--i:6"></i><i style="--i:7"></i><i style="--i:8"></i><i style="--i:9"></i><i style="--i:10"></i><i style="--i:11"></i><i style="--i:12"></i><i style="--i:13"></i><i style="--i:14"></i><i style="--i:15"></i><i style="--i:16"></i><i style="--i:17"></i><i style="--i:18"></i><i style="--i:19"></i>';
-  $('#main').innerHTML='<section class="wrap login-stage">'+loginFx()+'<div class="bp-wrap" aria-hidden="true"><div class="bp-scale"><div class="bp-scene"><span class="bp-ball"></span><span class="bp-cap top"></span><div class="bp-pole">'+faces+'</div><span class="bp-shade"></span><span class="bp-cap bottom"></span></div><span class="pole-floor"></span></div></div><div class="tilt"><div class="card login"><span class="login-chip">Staff and admin</span><h1>Welcome back</h1><p class="muted" style="margin:-6px 0 16px">Log in to manage today\'s bookings.</p><form id="loginForm" novalidate><label>Username<input id="lUser" autocomplete="username"></label><label>Password<input id="lPass" type="password" autocomplete="current-password"></label><p id="lErr" class="err" role="alert"></p><button class="btn primary" type="submit">Log in</button><p style="margin:14px 0 0;text-align:center"><button type="button" class="btn ghost sm" data-top="forgot">Forgot password?</button></p></form></div></div></section>';
+  $('#main').innerHTML='<section class="wrap login-stage">'+loginFx()+'<div class="bp-wrap" aria-hidden="true"><div class="bp-scale"><div class="bp-scene"><span class="bp-ball"></span><span class="bp-cap top"></span><div class="bp-pole">'+faces+'</div><span class="bp-shade"></span><span class="bp-cap bottom"></span></div><span class="pole-floor"></span></div></div><div class="tilt"><div class="card login"><span class="login-chip">Staff and admin</span><h1>Welcome back</h1><p class="muted" style="margin:-6px 0 16px">Log in to manage today\'s bookings.</p><form id="loginForm" novalidate><label>Username<input id="lUser" maxlength="30" autocomplete="username"></label><label>Password<input id="lPass" type="password" maxlength="100" autocomplete="current-password"></label><p id="lErr" class="err" role="alert"></p><button class="btn primary" type="submit">Log in</button><p style="margin:14px 0 0;text-align:center"><button type="button" class="btn ghost sm" data-top="forgot">Forgot password?</button></p></form></div></div></section>';
   initTilt();
+  try{if(sessionStorage.getItem('ct_idle')){sessionStorage.removeItem('ct_idle');$('#lErr').textContent='You were logged out after 30 minutes without activity. Please log in again.';}}catch(e){}
   $('#loginForm').onsubmit=function(e){
     e.preventDefault();
     var err=$('#lErr');err.textContent='';
@@ -507,7 +596,7 @@ function authCard(html){
 }
 // Step 1: ask for the username or recovery email. The server always gives the same answer.
 function renderForgot(){
-  authCard('<span class="login-chip">Staff and admin</span><h1>Forgot password?</h1><p class="muted" style="margin:-6px 0 16px">Enter your username or recovery email. We will email you a link to choose a new password.</p><form id="fpForm" novalidate><label>Username or email<input id="fpId" autocomplete="username"></label><p id="fpErr" class="err" role="alert"></p><button class="btn primary" type="submit">Send reset link</button></form><p style="margin:14px 0 0;text-align:center"><button type="button" class="btn ghost sm" data-top="login">Back to log in</button></p>');
+  authCard('<span class="login-chip">Staff and admin</span><h1>Forgot password?</h1><p class="muted" style="margin:-6px 0 16px">Enter your username or recovery email. We will email you a link to choose a new password.</p><form id="fpForm" novalidate><label>Username or email<input id="fpId" maxlength="120" data-only="email" autocomplete="username"></label><p id="fpErr" class="err" role="alert"></p><button class="btn primary" type="submit">Send reset link</button></form><p style="margin:14px 0 0;text-align:center"><button type="button" class="btn ghost sm" data-top="login">Back to log in</button></p>');
   $('#fpForm').onsubmit=function(e){
     e.preventDefault();
     var err=$('#fpErr'),btn=this.querySelector('button[type=submit]'),v=$('#fpId').value.trim();
@@ -525,11 +614,11 @@ function renderReset(){
   authCard('<p class="hint">Checking your link...</p>');
   api.get('/auth/reset/'+resetToken).then(function(r){
     if(ui.mode!=='reset')return;
-    authCard('<span class="login-chip">Reset password</span><h1>Choose a new password</h1><p class="muted" style="margin:-6px 0 16px">Hi '+esc(r.name||'there')+', pick a password you have not used before.</p><form id="rpForm" novalidate><label>New password<input id="rpNew" type="password" autocomplete="new-password"></label><label>Confirm new password<input id="rpCon" type="password" autocomplete="new-password"></label><p id="rpErr" class="err" role="alert"></p><button class="btn primary" type="submit">Save new password</button></form>');
+    authCard('<span class="login-chip">Reset password</span><h1>Choose a new password</h1><p class="muted" style="margin:-6px 0 16px">Hi '+esc(r.name||'there')+', pick a password you have not used before.</p><form id="rpForm" novalidate><label>New password<input id="rpNew" type="password" maxlength="100" autocomplete="new-password"></label><p class="muted" style="margin:-4px 0 8px;font-size:.85rem">At least 8 characters, with a letter and a number.</p><label>Confirm new password<input id="rpCon" type="password" maxlength="100" autocomplete="new-password"></label><p id="rpErr" class="err" role="alert"></p><button class="btn primary" type="submit">Save new password</button></form>');
     $('#rpForm').onsubmit=function(e){
       e.preventDefault();
       var err=$('#rpErr'),btn=this.querySelector('button[type=submit]');
-      if($('#rpNew').value.length<6){err.textContent='Use at least 6 characters.';return;}
+      var bad=pwProblem($('#rpNew').value);if(bad){err.textContent=bad;return;}
       if($('#rpNew').value!==$('#rpCon').value){err.textContent='The passwords do not match.';return;}
       err.textContent='';btn.disabled=true;
       api.post('/auth/reset',{token:resetToken,password:$('#rpNew').value})
@@ -545,13 +634,28 @@ function renderReset(){
 }
 
 /* ---------- App shell ---------- */
+// New passwords: 8+ characters with at least one letter and one number (the server checks the same rule).
+function pwProblem(v){return (v.length<8||!/[A-Za-z]/.test(v)||!/\d/.test(v))?'Use at least 8 characters, with at least one letter and one number.':'';}
+// Warnings at the top of every staff page
+function appNotices(){
+  var c=$('#content');if(!c)return;
+  var html='';
+  if(session.defaultPassword)html+='<div class="alertbar" role="alert"><span><strong>Change your starter password.</strong> This account still uses the password it came with. Anyone who knows it can log in.</span><button class="btn sm primary" data-top="pw">Change it now</button></div>';
+  if(!session.email)html+='<div class="alertbar soft" role="status"><span><strong>Add a recovery email.</strong> It is needed for "Forgot password?" and for security alerts.</span><button class="btn sm" data-top="pw">Add email</button></div>';
+  var cl=closedOn(todayISO());
+  if(cl)html+='<div class="alertbar soft" role="status"><span><strong>The shop is marked closed today</strong>'+(cl.reason?' ('+esc(cl.reason)+')':'')+'. Nobody can book today.</span></div>';
+  if(html)c.insertAdjacentHTML('afterbegin',html);
+}
+
 function renderApp(){
   var items=[['dashboard','Dashboard'],['appointments','Appointments'],['schedule','Schedule'],['clients','Clients'],['analytics','Analytics']];
-  if(session.role==='admin')items=items.concat([['services','Services and pricing'],['staff','Staff and hours'],['gallery','Gallery'],['website','Website'],['messages','Messages'],['feedback','Feedback'],['audit','Audit log']]);
+  if(session.role==='admin')items=items.concat([['services','Services and pricing'],['staff','Staff and hours'],['gallery','Gallery'],['website','Website'],['messages','Messages'],['feedback','Feedback'],['audit','Activity log']]);
   items.push(['security','Face and ID'+(db.security&&db.security.enabled&&!db.security.enrolled?'<i class="navdot" title="Not set up yet"></i>':'')]);
   if(!items.some(function(i){return i[0]===ui.view;}))ui.view='dashboard';
-  $('#main').innerHTML='<div class="shell"><nav class="side" aria-label="Sections">'+items.map(function(i){return '<button class="navb'+(ui.view===i[0]?' cur':'')+'" data-view="'+i[0]+'">'+svgIcon(NAVICO[i[0]])+'<span>'+i[1]+'</span></button>';}).join('')+'</nav><section class="content" id="content"></section></div>';
+  $('#main').innerHTML='<div class="shell'+(sideIsOpen()?' side-open':'')+'"><div class="side-backdrop" data-side="close"></div><nav class="side" id="sideNav" aria-label="Sections"><div class="side-head"><strong>Menu</strong><button type="button" class="btn sm" data-side="close">Close</button></div>'+items.map(function(i){return '<button class="navb'+(ui.view===i[0]?' cur':'')+'" data-view="'+i[0]+'">'+svgIcon(NAVICO[i[0]])+'<span>'+i[1]+'</span></button>';}).join('')+'</nav><section class="content" id="content"></section></div>';
   ({dashboard:viewDashboard,appointments:viewAppointments,schedule:viewSchedule,clients:viewClients,services:viewServices,staff:viewStaff,gallery:viewGallery,website:viewWebsite,security:viewSecurity,analytics:viewAnalytics,feedback:viewFeedback,messages:viewMessages,audit:viewAudit})[ui.view]();
+  appNotices();
+  syncSide();
 }
 
 function untilLabel(a){
@@ -568,13 +672,84 @@ function viewDashboard(){
   var pending=db.appointments.filter(function(a){return a.status==='pending';}).sort(byTime);
   var done=todays.filter(function(a){return a.status==='completed';}).length;
   var upcoming=todays.filter(function(a){return a.status==='confirmed';}).length;
-  var overdue=todays.filter(function(a){return a.status==='confirmed'&&toMin(a.time)<nowMin()-30;});
-  var pendHtml=pending.length?pending.slice(0,6).map(function(a){return '<li><div class="l"><strong>'+esc(a.clientName)+'</strong><br><span class="muted">'+esc(a.serviceName)+' with '+esc(a.staffName)+', '+fmtDate(a.date)+' '+fmtTime(a.time)+'</span></div><button class="btn sm primary" data-act="confirmed" data-id="'+a.id+'">Confirm</button></li>';}).join(''):'<li><span class="empty">All caught up! New online bookings will show up here.</span></li>';
-  var odHtml=overdue.map(function(a){return '<li><div class="l"><strong>'+esc(a.clientName)+'</strong><br><span class="muted">Was due '+fmtTime(a.time)+' with '+esc(a.staffName)+'</span></div><span><button class="btn sm primary" data-act="completed" data-id="'+a.id+'">Complete</button><button class="btn sm" data-act="no-show" data-id="'+a.id+'">No-show</button></span></li>';}).join('');
+  var refunds=db.appointments.filter(function(a){return a.refundDue;});
+  // Confirmed bookings whose time has passed (today, or an earlier day) that nobody marked Completed or No-show yet.
+  // A client with such a booking cannot book again online until it is marked.
+  var overdue=db.appointments.filter(function(a){return a.status==='confirmed'&&(a.date<t||(a.date===t&&toMin(a.time)<nowMin()-30));}).sort(function(x,y){return (x.date+x.time)<(y.date+y.time)?-1:1;});
+  var pendHtml=pending.length?pending.slice(0,6).map(function(a){return '<li><div class="l"><strong>'+esc(a.clientName)+'</strong><br><span class="muted">'+esc(a.serviceName)+' with '+esc(a.staffName)+', '+fmtDate(a.date)+' '+fmtTime(a.time)+'</span></div>'+(a.depositAmount>0&&!a.depositPaid?'<button class="btn sm primary" data-act="deposit" data-id="'+a.id+'">Downpayment received</button>':'<button class="btn sm primary" data-act="confirmed" data-id="'+a.id+'">Confirm</button>')+'</li>';}).join(''):'<li><span class="empty">All caught up! New online bookings will show up here.</span></li>';
+  var odHtml=overdue.map(function(a){return '<li><div class="l"><strong>'+esc(a.clientName)+'</strong><br><span class="muted">Was due '+(a.date===t?'':fmtDate(a.date)+' ')+fmtTime(a.time)+' with '+esc(a.staffName)+'</span></div><span><button class="btn sm primary" data-act="completed" data-id="'+a.id+'">Complete</button><button class="btn sm" data-act="no-show" data-id="'+a.id+'">No-show</button></span></li>';}).join('');
   var todayHtml=todays.length?todays.map(function(a){return '<li><div class="l"><strong>'+fmtTime(a.time)+'</strong> '+esc(a.clientName)+'<br><span class="muted">'+esc(a.serviceName)+' with '+esc(a.staffName)+'</span></div><span style="text-align:right">'+badge(a.status)+'<br>'+untilLabel(a)+'</span></li>';}).join(''):'<li><span class="empty">A quiet day so far. Walk-ins are always welcome.</span></li>';
+  var refHtml=refunds.map(function(a){return '<li><div class="l"><strong>'+esc(a.clientName)+'</strong><br><span class="refund-due">Refund due: '+peso(a.depositAmount)+'</span> <span class="muted">for cancelled #'+a.id+'</span></div><button class="btn sm primary" data-act="refund" data-id="'+a.id+'">Refund sent</button></li>';}).join('');
+  if(refunds.length&&!pending.length)pendHtml='';
+  var admin=session.role==='admin';
+  var salesCard='<div class="card dashlink" data-view="analytics" role="link" tabindex="0" aria-label="Sales for the last 30 days. Open analytics."><div class="sechead"><h2>Sales, last 30 days</h2><span class="more">Open analytics &rarr;</span></div><div id="dSales"><p class="hint">Loading...</p></div></div>';
+  var svcCard='<div class="card dashlink" data-view="analytics" role="link" tabindex="0" aria-label="Top services. Open analytics."><div class="sechead"><h2>Top services</h2><span class="more">Analytics &rarr;</span></div><div id="dSvc"><p class="hint">Loading...</p></div></div>';
+  var daysCard='<div class="card dashlink" data-view="analytics" role="link" tabindex="0" aria-label="Busiest days. Open analytics."><div class="sechead"><h2>Busiest days</h2><span class="more">Analytics &rarr;</span></div><div id="dDays"><p class="hint">Loading...</p></div></div>';
   $('#content').innerHTML='<div class="head"><div><h1>'+greeting()+'</h1><p class="muted">Here is what is happening at the shop today.</p></div><button class="btn primary" data-act="walkin">Add walk-in</button></div>'+
   '<div class="stats"><div class="stat">'+sico('cal','blue')+'<b>'+todays.length+'</b><span>Bookings today</span></div><div class="stat">'+sico('clock','amber')+'<b>'+pending.length+'</b><span>Pending requests</span></div><div class="stat">'+sico('check','blue')+'<b>'+upcoming+'</b><span>Confirmed, still to come</span></div><div class="stat">'+sico('check','green')+'<b>'+done+'</b><span>Completed today</span></div></div>'+
-  '<div class="two"><div class="card"><h2>Needs your attention</h2><ul class="list">'+odHtml+pendHtml+'</ul></div><div class="card"><h2>Today\'s bookings</h2><ul class="list">'+todayHtml+'</ul></div></div>';
+  '<div class="dash2'+(admin?'':' one')+'">'+salesCard+(admin?dashFeedback():'')+'</div>'+
+  '<div class="two"><div class="card"><h2>Needs your attention</h2><ul class="list">'+refHtml+odHtml+pendHtml+'</ul></div><div class="card"><h2>Today\'s bookings</h2><ul class="list">'+todayHtml+'</ul></div></div>'+
+  '<div class="dash3'+(admin?'':' c2')+'">'+svcCard+daysCard+(admin?dashActivity():'')+'</div>';
+  dashFill();
+}
+
+/* ---------- Dashboard overview cards (each one opens the page with the full details) ---------- */
+var dash={seq:0,data:null};
+function trunc(t,n){t=String(t||'');return t.length>n?t.slice(0,n-1)+'\u2026':t;}
+function dashFeedback(){
+  var d=db.fbAdmin||{stats:{},items:[]},s=d.stats||{};
+  var recent=(d.items||[]).filter(function(i){return !i.removed&&i.comment;}).slice(0,2);
+  var body=s.received?'<div class="dashnum"><b>'+Number(s.average).toFixed(1)+'</b>'+starsHtml(Math.round(s.average))+'</div><p class="muted" style="margin:2px 0 10px">Average from '+s.received+' feedback &middot; '+(s.responseRate||0)+'% of clients answered</p>'+
+    (recent.length?recent.map(function(i){return '<blockquote class="dashq">\u201C'+esc(trunc(i.comment,90))+'\u201D <span class="muted">by '+esc(i.name)+'</span></blockquote>';}).join(''):'<p class="muted">No written comments yet.</p>'):
+    '<p class="empty">No feedback yet. Clients get an email to rate their visit when you mark a booking Completed.</p>';
+  return '<div class="card dashlink" data-view="feedback" role="link" tabindex="0" aria-label="Feedback summary. Open feedback."><div class="sechead"><h2>Feedback</h2><span class="more">See all &rarr;</span></div>'+body+'</div>';
+}
+function dashActivity(){
+  var rows=(db.audit||[]).slice(0,5).map(function(l){return '<li><div class="l">'+esc(trunc(l.text,70))+'</div><span class="muted" style="white-space:nowrap">'+new Date(l.ts).toLocaleString('en-PH',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})+'</span></li>';}).join('');
+  return '<div class="card dashlink" data-view="audit" role="link" tabindex="0" aria-label="Recent activity. Open the activity log."><div class="sechead"><h2>Recent activity</h2><span class="more">Activity log &rarr;</span></div><ul class="list">'+(rows||'<li><span class="empty">Nothing yet.</span></li>')+'</ul></div>';
+}
+function dashBars(series){
+  var W=560,H=150,T=8,B=22,ih=H-T-B,n=series.length,every=Math.ceil(n/6);
+  var max=Math.max.apply(null,series.map(function(s){return s.sales;}).concat([1]));
+  var step=W/n,bw=Math.max(2,Math.min(30,step*.7)),out='<line x1="0" x2="'+W+'" y1="'+(T+ih)+'" y2="'+(T+ih)+'" class="an-grid"/>';
+  series.forEach(function(s,k){
+    var h=ih*s.sales/max,x=step*k+(step-bw)/2,y=T+ih-h;
+    out+='<rect x="'+x.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+Math.max(h,s.sales>0?2:0).toFixed(1)+'" rx="3" class="an-bar"><title>'+esc(s.label+': '+pesoD(s.sales))+'</title></rect>';
+    if(k%every===0)out+='<text x="'+(step*k+step/2).toFixed(1)+'" y="'+(H-6)+'" text-anchor="middle" class="an-tick">'+esc(s.label)+'</text>';
+  });
+  return '<svg viewBox="0 0 '+W+' '+H+'" class="an-svg" role="img" aria-label="Bar chart of sales per day">'+out+'</svg>';
+}
+function dashSales(d){
+  var k=d.kpi,c=d.change;
+  return '<div class="dashnum"><b>'+pesoD(k.sales)+'</b>'+anDelta(c.sales,pesoD(d.previous.sales))+'</div><p class="muted" style="margin:2px 0 8px">'+k.visits+' completed visit'+(k.visits===1?'':'s')+' &middot; '+k.customers+' customer'+(k.customers===1?'':'s')+' &middot; '+pesoD(k.averageSale)+' average per visit</p>'+
+    (k.visits?dashBars(d.series):'<p class="empty">No completed visits in the last 30 days yet. Sales appear here when a booking is marked Completed.</p>');
+}
+function dashSvc(d){
+  var list=d.byService.slice(0,3);
+  if(!list.length)return '<p class="empty">No sales in the last 30 days.</p>';
+  var max=Math.max.apply(null,list.map(function(s){return s.sales;}).concat([1]));
+  return list.map(function(s){return '<div class="hbar"><span class="hl">'+esc(s.name)+'</span><div class="ht"><div class="hf" style="width:'+Math.max(2,s.sales/max*100).toFixed(1)+'%"></div></div><span class="hv"><b>'+pesoD(s.sales)+'</b> <span class="muted">'+s.visits+' visit'+(s.visits===1?'':'s')+'</span></span></div>';}).join('');
+}
+function dashDays(d){
+  var rows=d.byDay.slice().sort(function(a,b){return b.bookings-a.bookings;}).slice(0,3);
+  if(!rows[0]||!rows[0].bookings)return '<p class="empty">No bookings in the last 30 days.</p>';
+  var max=rows[0].bookings;
+  return rows.map(function(r){return '<div class="hbar"><span class="hl">'+r.day+'</span><div class="ht"><div class="hf" style="width:'+Math.max(2,r.bookings/max*100).toFixed(1)+'%"></div></div><span class="hv"><b>'+r.bookings+' booking'+(r.bookings===1?'':'s')+'</b></span></div>';}).join('');
+}
+// Fills the sales, services and days cards: shows the last answer straight away, then updates it.
+function dashFill(){
+  var seq=++dash.seq,t=todayISO();
+  var paint=function(d){
+    if(ui.view!=='dashboard'||!$('#dSales'))return;
+    $('#dSales').innerHTML=dashSales(d);$('#dSvc').innerHTML=dashSvc(d);$('#dDays').innerHTML=dashDays(d);
+  };
+  if(dash.data)paint(dash.data);
+  api.get('/analytics?from='+addDays(t,-29)+'&to='+t).then(function(d){
+    dash.data=d;if(seq===dash.seq)paint(d);
+  }).catch(function(){
+    if(seq!==dash.seq||dash.data||ui.view!=='dashboard'||!$('#dSales'))return;
+    ['#dSales','#dSvc','#dDays'].forEach(function(id){$(id).innerHTML='<p class="muted">Could not load this right now.</p>';});
+  });
 }
 
 function sortApts(list){
@@ -583,15 +758,27 @@ function sortApts(list){
   var past=list.filter(function(a){return a.date<t;}).sort(byTime).reverse();
   return up.concat(past);
 }
+function depLabel(a){
+  if(!(a.depositAmount>0))return '';
+  if(a.status==='cancelled'){
+    if(!a.depositPaid)return '';
+    return a.refunded?'<br><span class="muted">Downpayment refunded (ref '+esc(a.refundRef)+')</span>':'<br><span class="refund-due">Refund due: '+peso(a.depositAmount)+'</span>';
+  }
+  return a.depositPaid?'<br><span class="muted">Downpayment paid'+(a.depositRef?' (ref '+esc(a.depositRef)+')':'')+'</span>':'<br><span class="muted">Waiting for '+peso(a.depositAmount)+' downpayment</span>';
+}
 function aptActions(a){
   var b=function(act,label,cls){return '<button class="btn sm '+(cls||'')+'" data-act="'+act+'" data-id="'+a.id+'">'+label+'</button>';};
-  if(a.status==='pending')return b('confirmed','Confirm','primary')+b('resched','Reschedule')+b('cancelled','Cancel','danger');
+  if(a.status==='pending'){
+    var need=a.depositAmount>0&&!a.depositPaid;
+    return (need?b('deposit','Downpayment received','primary'):b('confirmed','Confirm','primary')+(a.depositAmount>0?b('undeposit','Not paid'):''))+b('resched','Reschedule')+b('cancelled','Cancel','danger');
+  }
   if(a.status==='confirmed')return b('completed','Complete','primary')+b('no-show','No-show')+b('resched','Reschedule')+b('cancelled','Cancel','danger');
+  if(a.status==='cancelled'&&a.refundDue)return b('refund','Refund sent','primary');
   return '<span class="muted">No actions</span>';
 }
 function viewAppointments(){
   $('#content').innerHTML='<div class="head"><h1>Appointments</h1><button class="btn primary" data-act="walkin">Add walk-in</button></div>'+
-  '<div class="card filters"><label>Search client<input data-f="q" type="search" placeholder="Name or number" value="'+esc(filt.q)+'"></label>'+
+  '<div class="card filters"><label>Search client<input data-f="q" type="search" maxlength="60" placeholder="Name or number" value="'+esc(filt.q)+'"></label>'+
   '<label>Date<input data-f="date" type="date" value="'+filt.date+'"></label>'+
   '<label>Status<select data-f="status"><option value="">All statuses</option>'+['pending','confirmed','completed','cancelled','no-show'].map(function(s){return '<option value="'+s+'"'+(filt.status===s?' selected':'')+'>'+s.charAt(0).toUpperCase()+s.slice(1)+'</option>';}).join('')+'</select></label>'+
   '<label>Barber<select data-f="staff"><option value="">All barbers</option>'+db.staff.map(function(s){return '<option value="'+s.id+'"'+(filt.staff===s.id?' selected':'')+'>'+esc(s.name)+'</option>';}).join('')+'</select></label>'+
@@ -611,7 +798,7 @@ function renderAptTable(){
   list=sortApts(list);
   var info=paged('apt',list);$('#aptPager').innerHTML=pagerHtml('apt',info);
   $('#aptBody').innerHTML=list.length?info.rows.map(function(a){
-    return '<tr><td><strong>'+fmtTime(a.time)+'</strong><br><span class="muted">'+fmtDate(a.date)+'</span></td><td>'+esc(a.clientName)+'<br><span class="muted">'+esc(a.contact||'No number')+(a.email?'<br>'+esc(a.email):'')+'</span></td><td>'+esc(a.serviceName)+'<br><span class="muted">'+peso(a.price)+', '+a.duration+' min</span></td><td>'+esc(a.staffName)+'</td><td>'+(a.source==='walk-in'?'Walk-in':'Online')+'</td><td>'+badge(a.status)+'</td><td class="acts">'+aptActions(a)+'</td></tr>';
+    return '<tr><td><strong>'+fmtTime(a.time)+'</strong><br><span class="muted">'+fmtDate(a.date)+'</span></td><td>'+esc(a.clientName)+'<br><span class="muted">'+esc(a.contact||'No number')+(a.email?'<br>'+esc(a.email):'')+'</span></td><td>'+esc(a.serviceName)+'<br><span class="muted">'+peso(a.price)+', '+a.duration+' min</span></td><td>'+esc(a.staffName)+'</td><td>'+(a.source==='walk-in'?'Walk-in':'Online')+'</td><td>'+badge(a.status)+depLabel(a)+'</td><td class="acts">'+aptActions(a)+'</td></tr>';
   }).join(''):'<tr><td colspan="7"><span class="empty">No appointments match these filters.</span></td></tr>';
   $('#aptCount').textContent=list.length+' appointment'+(list.length===1?'':'s')+' shown';
 }
@@ -629,7 +816,7 @@ function viewSchedule(){
 }
 
 function viewClients(){
-  $('#content').innerHTML='<div class="head"><h1>Clients</h1></div><div class="card filters" style="grid-template-columns:1fr"><label>Search clients<input data-f="cq" type="search" placeholder="Name or contact number" value="'+esc(cq.q)+'"></label></div><div class="card tablewrap"><table><thead><tr><th>Client</th><th>Contact</th><th>Visits</th><th>Last visit</th><th>Frequent services</th><th></th></tr></thead><tbody id="cBody"></tbody></table></div><div id="cPager"></div>';
+  $('#content').innerHTML='<div class="head"><h1>Clients</h1></div><div class="card filters" style="grid-template-columns:1fr"><label>Search clients<input data-f="cq" type="search" maxlength="60" placeholder="Name or contact number" value="'+esc(cq.q)+'"></label></div><div class="card tablewrap"><table><thead><tr><th>Client</th><th>Contact</th><th>Visits</th><th>Last visit</th><th>Frequent services</th><th></th></tr></thead><tbody id="cBody"></tbody></table></div><div id="cPager"></div>';
   renderClientTable();
 }
 function renderClientTable(){
@@ -654,7 +841,7 @@ function viewServices(){
 function serviceModal(id){
   var s=id?svc(id):{name:'',price:150,duration:30};
   var durs=[15,30,45,60,75,90,120];
-  openModal('<h2>'+(id?'Edit service':'Add service')+'</h2><form id="svcForm" novalidate><label>Service name<input id="fName" value="'+esc(s.name)+'"></label><div class="row2"><label>Price (PHP)<input id="fPrice" type="number" min="0" step="10" value="'+s.price+'"></label><label>Duration<select id="fDur">'+durs.map(function(d){return '<option value="'+d+'"'+(d===s.duration?' selected':'')+'>'+d+' min</option>';}).join('')+'</select></label></div><p class="err" id="fErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" type="submit">Save service</button></div></form>');
+  openModal('<h2>'+(id?'Edit service':'Add service')+'</h2><form id="svcForm" novalidate><label>Service name<input id="fName" maxlength="60" value="'+esc(s.name)+'"></label><div class="row2"><label>Price (PHP)<input id="fPrice" inputmode="numeric" maxlength="6" data-only="digits" value="'+s.price+'"></label><label>Duration<select id="fDur">'+durs.map(function(d){return '<option value="'+d+'"'+(d===s.duration?' selected':'')+'>'+d+' min</option>';}).join('')+'</select></label></div><p class="err" id="fErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" type="submit">Save service</button></div></form>');
   $('#svcForm').onsubmit=function(e){
     e.preventDefault();
     var name=$('#fName').value.trim(),price=Number($('#fPrice').value),dur=Number($('#fDur').value);
@@ -668,8 +855,28 @@ function serviceModal(id){
   };
 }
 
+function closureCard(){
+  var list=(db.closures||[]).map(function(c){return '<li><div class="l"><strong>'+esc(fmtDate(c.date))+'</strong>'+(c.reason?'<br><span class="muted">'+esc(c.reason)+'</span>':'')+'</div><button class="btn sm" data-act="close-del" data-id="'+c.id+'">Open again</button></li>';}).join('');
+  return '<div class="card" style="margin-bottom:16px"><div class="sechead"><h2>Shop closed dates</h2><button class="btn" data-act="close-add">Close the shop on a date</button></div><p class="muted" style="margin:0 0 6px">Holidays or emergencies. Nobody can book a closed date, online or as a walk-in.</p>'+(list?'<ul class="list">'+list+'</ul>':'<p class="muted">No closed dates coming up.</p>')+'</div>';
+}
+function shopClosureModal(){
+  var t=todayISO();
+  openModal('<h2>Close the shop</h2><p class="muted" style="margin-bottom:12px">Bookings already made on these dates are not cancelled. You will be told how many to move or cancel.</p><form id="clForm" novalidate><div class="row2"><label>First date<input type="date" id="clFrom" value="'+t+'" min="'+t+'"></label><label>Last date<input type="date" id="clTo" min="'+t+'"></label></div><p class="muted" style="margin:-4px 0 12px;font-size:.85rem">For a single day, like December 25, leave the last date empty.</p><label>Reason<input id="clWhy" maxlength="60" placeholder="Christmas Day"></label><p class="err" id="clErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" type="submit">Close the shop</button></div></form>');
+  $('#clForm').onsubmit=function(e){
+    e.preventDefault();
+    var from=$('#clFrom').value,to=$('#clTo').value||from;
+    if(!from){$('#clErr').textContent='Choose the date.';return;}
+    if(to<from){$('#clErr').textContent='The last date must not be before the first date.';return;}
+    api.post('/closures',{from:from,to:to,reason:$('#clWhy').value.trim()})
+    .then(function(r){
+      closeModal();
+      return api.get('/closures').then(function(c){db.closures=c;return refresh();}).then(function(){toast('Shop closed. Nobody can book '+(r.days===1?'that date':'those dates')+'.'+(r.affected?' '+r.affected+' booking'+(r.affected===1?' is':'s are')+' already on '+(r.days===1?'that date':'those dates')+': please reschedule or cancel '+(r.affected===1?'it':'them')+'.':''));});
+    })
+    .catch(function(ex){$('#clErr').textContent=ex.message;});
+  };
+}
 function viewStaff(){
-  $('#content').innerHTML='<div class="head"><h1>Staff and hours</h1></div><p class="muted" style="margin:-4px 0 14px">New bookings are given to a random barber who is working that day, is not marked absent, and has nothing booked at that time.</p><div class="scards">'+db.staff.map(function(s){
+  $('#content').innerHTML='<div class="head"><h1>Staff and hours</h1></div>'+closureCard()+'<p class="muted" style="margin:-4px 0 14px">New bookings are given to a random barber who is working that day, is not marked absent, and has nothing booked at that time.</p><div class="scards">'+db.staff.map(function(s){
     var ab=(db.absences||[]).filter(function(x){return String(x.staffId)===s.id;});
     var abHtml=ab.length?'<ul class="list" style="margin:8px 0">'+ab.map(function(x){return '<li><div class="l"><strong>'+fmtDate(x.date)+'</strong>'+(x.reason?'<br><span class="muted">'+esc(x.reason)+'</span>':'')+'</div><button class="btn sm" data-act="absent-del" data-id="'+x.id+'">Remove</button></li>';}).join('')+'</ul>':'<p class="muted" style="margin:4px 0 8px">No upcoming absences.</p>';
     return '<div class="card"><h2>'+esc(s.name)+'</h2><dl><dt>Hours</dt><dd>'+fmtTime(s.start)+' to '+fmtTime(s.end)+'</dd><dt>Works</dt><dd>'+(s.days.length?s.days.map(function(d){return DAYS[d];}).join(', '):'No days set')+'</dd><dt>Services</dt><dd>'+(s.services.length?esc(s.services.map(function(id){return svc(id).name;}).join(', ')):'None assigned')+'</dd></dl><button class="btn" data-act="staff-edit" data-id="'+s.id+'">Edit hours and services</button><h3 style="margin:16px 0 0;font-size:1rem">Absences</h3>'+abHtml+'<button class="btn" data-act="absent-add" data-id="'+s.id+'">Mark absent</button></div>';
@@ -771,9 +978,12 @@ function moveGallery(id,dir){
 
 /* ---------- Website text (admin) ---------- */
 // [key, label, max length, 'a' for a long text box, hint]. The limits match app/Models/SiteSetting.php.
+var WEB_ONLY={gcashNumber:'digits',downpayment:'digits',gcashName:'name'};
 var WEB=[
  {t:'Shop details',d:'Your shop name shows at the top of every page, in the browser tab, and in booking emails.',f:[['shopName','Shop name',80],['phone','Phone number',40],['address','Address',160],['mapQuery','Map location',200,'','An address or coordinates. Leave empty to hide the map.']]},
+ {t:'Downpayment (GCash)',d:'Online bookings must send this downpayment before staff can confirm them. It is emailed to the client and shown after booking. Leave the GCash number empty, or the amount at 0, to switch it off. Put your GCash QR picture in the file public/images/gcash-qr.png.',f:[['gcashNumber','GCash number',11,'','11 digits, starting with 09'],['gcashName','GCash account name',60],['downpayment','Downpayment amount (PHP)',6,'','Whole pesos, for example 100']]},
  {t:'Top of the home page',f:[['headline','Headline',120],['intro','Intro text',500,'a'],['bookLabel','Main button',40],['seeServicesLabel','Second button',40],['finePrint','Small line under the buttons',160]]},
+ {t:'About us',d:'The story in the About section of the home page. Press Enter twice to start a new paragraph.',f:[['aboutTitle','About heading',80],['aboutText','About text',900,'a']]},
  {t:'Home page sections',d:'Leave a short description empty to hide it.',f:[['galleryTitle','Gallery title',80],['gallerySub','Gallery description',200],['servicesTitle','Services title',80],['servicesSub','Services description',200],['teamTitle','Team title',80],['teamSub','Team description',200],['feedbackTitle','Feedback title',80],['feedbackSub','Feedback description',200],['visitTitle','Visit title',80]]},
  {t:'Booking steps',f:[['stepsTitle','Steps title',80],['stepsSub','Steps description',200],['step1Title','Step 1 title',40],['step1Text','Step 1 text',160],['step2Title','Step 2 title',40],['step2Text','Step 2 text',160],['step3Title','Step 3 title',40],['step3Text','Step 3 text',160]]},
  {t:'Bottom banner',f:[['ctaTitle','Banner title',120],['ctaText','Banner text',200]]},
@@ -784,7 +994,7 @@ function viewWebsite(){
   var groups=WEB.map(function(g){
     var fields=g.f.map(function(f){
       var long=f[3]==='a',val=SITE[f[0]]==null?'':String(SITE[f[0]]),def=TEXT_DEFAULTS[f[0]]||'';
-      var input=long?'<textarea id="w_'+f[0]+'" rows="3" maxlength="'+f[2]+'">'+esc(val)+'</textarea>':'<input id="w_'+f[0]+'" maxlength="'+f[2]+'" value="'+esc(val)+'"'+(def?' placeholder="'+esc(def)+'"':'')+'>';
+      var input=long?'<textarea id="w_'+f[0]+'" rows="3" maxlength="'+f[2]+'">'+esc(val)+'</textarea>':'<input id="w_'+f[0]+'" maxlength="'+f[2]+'"'+(WEB_ONLY[f[0]]?' data-only="'+WEB_ONLY[f[0]]+'"'+(WEB_ONLY[f[0]]==='digits'?' inputmode="numeric"':''):'')+' value="'+esc(val)+'"'+(def?' placeholder="'+esc(def)+'"':'')+'>';
       return '<label'+(long?' class="full"':'')+'>'+esc(f[1])+input+(f[4]?'<span class="hint">'+esc(f[4])+'</span>':'')+'</label>';
     }).join('');
     return '<div class="card wgroup"><h2>'+esc(g.t)+'</h2>'+(g.d?'<p class="muted" style="margin:4px 0 14px">'+esc(g.d)+'</p>':'')+'<div class="wgrid">'+fields+'</div></div>';
@@ -797,12 +1007,13 @@ function saveWebsite(){
   WEB.forEach(function(g){g.f.forEach(function(f){var el=$('#w_'+f[0]);if(el)settings[f[0]]=el.value.trim();});});
   var missing=['shopName','headline','bookLabel','bookButton'].filter(function(k){return !settings[k];});
   if(missing.length){$('#wErr').textContent='Fill in the shop name, headline, main button and send button.';return Promise.resolve();}
+  if(settings.gcashNumber&&!/^09\d{9}$/.test(settings.gcashNumber)){$('#wErr').textContent='The GCash number must be 11 digits and start with 09.';return Promise.resolve();}
   $('#wErr').textContent='';
   return api.put('/site',{settings:settings}).then(function(){return refresh();}).then(function(){toast('Website updated');});
 }
 
 /* ---------- Messages (admin): texts and emails sent to clients ---------- */
-var EVENT_LABEL={received:'Request received',confirmed:'Confirmed',cancelled:'Cancelled',rescheduled:'Rescheduled',reminder:'Reminder',feedback:'Feedback request'};
+var EVENT_LABEL={refunded:'Refund sent',received:'Request received',confirmed:'Confirmed',cancelled:'Cancelled',rescheduled:'Rescheduled',reminder:'Reminder',feedback:'Feedback request'};
 function msgStatus(st){
   var cls=st==='sent'?'b-confirmed':st==='logged'?'b-pending':st==='failed'?'b-no-show':'b-cancelled';
   var label=st==='sent'?'Sent':st==='logged'?'Logged':st==='failed'?'Failed':'Skipped';
@@ -819,9 +1030,70 @@ function viewMessages(){
   '<div class="card tablewrap"><table><thead><tr><th>When</th><th>Type</th><th>To</th><th>Event</th><th>Status</th><th>Message</th></tr></thead><tbody>'+(rows||'<tr><td colspan="6"><span class="empty">No messages yet. They will show up here after a client books.</span></td></tr>')+'</tbody></table></div>'+pagerHtml('msg',info);
 }
 
+// Activity log (the old "Audit log"): who did what, with filters.
+var ACT_TYPES=[['appointments','Appointments and payments'],['account','Logins and accounts'],['staff','Staff and schedule'],['services','Services and prices'],['website','Website'],['gallery','Gallery'],['feedback','Feedback'],['messages','Messages'],['other','Other']];
+var ACT_PERIODS=[['all','All time'],['today','Today'],['7d','Last 7 days'],['30d','Last 30 days'],['month','This month'],['custom','Custom dates']];
+var alog={preset:'all',from:'',to:'',actor:'',type:'',q:'',seq:0,items:[],total:0,actors:[]};
+function actRange(){
+  var t=todayISO(),d=parseD(t);
+  if(alog.preset==='today')return [t,t];
+  if(alog.preset==='7d')return [addDays(t,-6),t];
+  if(alog.preset==='30d')return [addDays(t,-29),t];
+  if(alog.preset==='month')return [iso(new Date(d.getFullYear(),d.getMonth(),1)),t];
+  if(alog.preset==='custom')return [alog.from,alog.to];
+  return ['',''];
+}
+function actorOptions(){
+  var list=alog.actors.length?alog.actors:Array.from(new Set((db.audit||[]).map(function(l){return l.user;})));
+  return '<option value="">Everyone</option>'+list.map(function(n){return '<option value="'+esc(n)+'"'+(alog.actor===n?' selected':'')+'>'+esc(n)+'</option>';}).join('');
+}
 function viewAudit(){
-  var info=paged('aud',db.audit.slice(0,100));
-  $('#content').innerHTML='<div class="head"><h1>Audit log</h1></div><div class="card"><ul class="list">'+info.rows.map(function(l){return '<li><div class="l">'+esc(l.text)+'</div><span class="muted" style="white-space:nowrap">'+new Date(l.ts).toLocaleString('en-PH',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})+'</span></li>';}).join('')+'</ul></div>'+pagerHtml('aud',info);
+  var custom=alog.preset==='custom';
+  $('#content').innerHTML='<div class="head"><div><h1>Activity log</h1><p class="muted">Who did what in the system. Use the filters to find something.</p></div></div>'+
+  '<div class="card anbar"><div class="anrange">'+
+    '<label>When<select id="actPeriod">'+ACT_PERIODS.map(function(p){return '<option value="'+p[0]+'"'+(alog.preset===p[0]?' selected':'')+'>'+p[1]+'</option>';}).join('')+'</select></label>'+
+    (custom?'<label>From<input type="date" id="actFrom" value="'+alog.from+'"></label><label>To<input type="date" id="actTo" value="'+alog.to+'"></label>':'')+
+    '<label>Person<select id="actWho">'+actorOptions()+'</select></label>'+
+    '<label>Type<select id="actType"><option value="">All types</option>'+ACT_TYPES.map(function(t){return '<option value="'+t[0]+'"'+(alog.type===t[0]?' selected':'')+'>'+t[1]+'</option>';}).join('')+'</select></label>'+
+    '<label>Search<input id="actQ" type="search" maxlength="60" placeholder="Words in the activity" value="'+esc(alog.q)+'"></label>'+
+    '<button type="button" class="btn" data-act="act-clear">Clear filters</button>'+
+  '</div></div><div id="actBody"><p class="hint">Loading...</p></div>';
+  var reload=function(){pages.aud=1;loadActivity();};
+  $('#actPeriod').onchange=function(){alog.preset=this.value;pages.aud=1;viewAudit();};
+  if(custom){var ch=function(){alog.from=$('#actFrom').value;alog.to=$('#actTo').value;reload();};$('#actFrom').onchange=ch;$('#actTo').onchange=ch;}
+  $('#actWho').onchange=function(){alog.actor=this.value;reload();};
+  $('#actType').onchange=function(){alog.type=this.value;reload();};
+  var timer;
+  $('#actQ').oninput=function(){var v=this.value.trim();clearTimeout(timer);timer=setTimeout(function(){alog.q=v;reload();},300);};
+  loadActivity();
+}
+function loadActivity(){
+  var seq=++alog.seq,r=actRange(),qs=[];
+  if(r[0])qs.push('from='+r[0]);if(r[1])qs.push('to='+r[1]);
+  if(alog.actor)qs.push('actor='+encodeURIComponent(alog.actor));
+  if(alog.type)qs.push('type='+alog.type);
+  if(alog.q)qs.push('q='+encodeURIComponent(alog.q));
+  api.get('/audit/search'+(qs.length?'?'+qs.join('&'):'')).then(function(d){
+    if(seq!==alog.seq||ui.view!=='audit')return;
+    alog.items=d.items||[];alog.total=d.total||0;alog.actors=d.actors||[];
+    var who=$('#actWho');if(who)who.innerHTML=actorOptions();
+    renderActivity();
+  }).catch(function(ex){
+    if(seq!==alog.seq||ui.view!=='audit'||!$('#actBody'))return;
+    $('#actBody').innerHTML='<div class="card"><p class="err" role="alert">'+esc(ex.message||'Could not load the activity log.')+'</p></div>';
+  });
+}
+function renderActivity(){
+  var box=$('#actBody');if(!box)return;
+  var label={};ACT_TYPES.forEach(function(t){label[t[0]]=t[1];});
+  var info=paged('aud',alog.items);
+  var rows=info.rows.map(function(l){
+    var when=new Date(l.ts);
+    return '<li><div class="l">'+esc(l.text)+'<br><span class="muted">'+esc(l.user)+' &middot; '+esc(label[l.type]||'Other')+'</span></div><span class="muted" style="white-space:nowrap;text-align:right">'+when.toLocaleDateString('en-PH',{month:'short',day:'numeric',year:'numeric'})+'<br>'+when.toLocaleTimeString('en-PH',{hour:'numeric',minute:'2-digit'})+'</span></li>';
+  }).join('');
+  var more=alog.total>alog.items.length?' Showing the latest '+alog.items.length+'. Use the filters to narrow it down.':'';
+  box.innerHTML='<p class="muted anctx">'+alog.total+' activit'+(alog.total===1?'y':'ies')+' found.'+more+'</p>'+
+    '<div class="card">'+(rows?'<ul class="list">'+rows+'</ul>':'<p class="empty">Nothing matches these filters.</p>')+'</div>'+pagerHtml('aud',info);
 }
 
 /* ---------- Actions ---------- */
@@ -833,9 +1105,37 @@ function setStatus(id,status){
     });
   });
 }
+// Staff checks the GCash payment, then records its reference number. Only then can the booking be confirmed.
+function depositModal(id){
+  var a=apt(id);if(!a)return;
+  openModal('<h2>Downpayment for Appointment #'+a.id+'</h2><p class="muted" style="margin-bottom:12px">'+esc(a.clientName)+' needs to pay <strong>'+peso(a.depositAmount)+'</strong> by GCash. Check that the payment arrived in your GCash, then enter the reference number from it.</p><form id="dpForm" novalidate><label>GCash reference number<input id="dpRef" inputmode="numeric" maxlength="20" data-only="digits" autocomplete="off" placeholder="Digits only"></label><p class="err" id="dpErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" type="submit">Payment received</button></div></form>');
+  $('#dpForm').onsubmit=function(e){
+    e.preventDefault();
+    var ref=$('#dpRef').value.trim();
+    if(!/^\d{6,20}$/.test(ref)){$('#dpErr').textContent='Enter the reference number (6 to 20 digits).';return;}
+    api.patch('/appointments/'+id+'/deposit',{ref:ref})
+    .then(function(){closeModal();return refresh().then(function(){toast('Downpayment recorded. You can now confirm Appointment #'+id+'.');});})
+    .catch(function(ex){$('#dpErr').textContent=ex.message;});
+  };
+}
+
+// The shop cancelled a booking that was already paid: send the downpayment back by GCash, then record the refund's reference number.
+function refundModal(id){
+  var a=apt(id);if(!a)return;
+  openModal('<h2>Refund for Appointment #'+a.id+'</h2><p class="muted" style="margin-bottom:12px">Send <strong>'+peso(a.depositAmount)+'</strong> back to '+esc(a.clientName)+' by GCash, to the GCash account that paid'+(a.contact?' (their mobile number is '+esc(a.contact)+')':'')+'. Then enter the reference number of your refund. The client is emailed that the refund was sent.</p><form id="rfForm" novalidate><label>GCash reference number of the refund<input id="rfRef" inputmode="numeric" maxlength="20" data-only="digits" autocomplete="off" placeholder="Digits only"></label><p class="err" id="rfErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" type="submit">Refund sent</button></div></form>');
+  $('#rfForm').onsubmit=function(e){
+    e.preventDefault();
+    var ref=$('#rfRef').value.trim();
+    if(!/^\d{6,20}$/.test(ref)){$('#rfErr').textContent='Enter the reference number (6 to 20 digits).';return;}
+    api.patch('/appointments/'+id+'/refund',{ref:ref})
+    .then(function(){closeModal();return refresh().then(function(){toast('Refund recorded. '+a.clientName+' was emailed.');});})
+    .catch(function(ex){$('#rfErr').textContent=ex.message;});
+  };
+}
+
 function walkinModal(){
   var w={serviceId:'',date:todayISO(),time:''};
-  openModal('<h2>Add walk-in</h2><form id="wForm" novalidate><div class="row2"><label>Client name<input id="wName"></label><label>Mobile number (optional)<input id="wPhone" inputmode="tel" placeholder="09XX XXX XXXX"></label></div><label>Email (optional)<input id="wEmail" type="email" inputmode="email" placeholder="name@example.com"></label><label>Service<select id="wService"><option value="">Choose a service</option>'+activeServices().map(function(s){return '<option value="'+s.id+'">'+esc(s.name)+' - '+peso(s.price)+'</option>';}).join('')+'</select></label><label>Date<input type="date" id="wDate" value="'+w.date+'" min="'+todayISO()+'"></label><fieldset><legend>Open times</legend><div class="slots" id="wSlots"></div></fieldset><p class="err" id="wErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" type="submit">Add walk-in</button></div></form>');
+  openModal('<h2>Add walk-in</h2><form id="wForm" novalidate><div class="row2"><label>Client name<input id="wName"'+A_NAME+'></label><label>Mobile number<input id="wPhone"'+A_PHONE+' placeholder="09XX XXX XXXX"></label></div><label>Email<input id="wEmail" type="email" inputmode="email"'+A_EMAIL+' placeholder="name@example.com"></label><label>Service<select id="wService"><option value="">Choose a service</option>'+activeServices().map(function(s){return '<option value="'+s.id+'">'+esc(s.name)+' - '+peso(s.price)+'</option>';}).join('')+'</select></label><label>Date<input type="date" id="wDate" value="'+w.date+'" min="'+todayISO()+'"></label><fieldset><legend>Open times</legend><div class="slots" id="wSlots"></div></fieldset><p class="err" id="wErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" type="submit">Add walk-in</button></div></form>');
   var refSlots=function(){renderSlots($('#wSlots'),{serviceId:w.serviceId,date:w.date,allowPast:true},w.time,function(t){w.time=t;});};
   refSlots();
   $('#wService').onchange=function(e){w.serviceId=e.target.value;w.time='';refSlots();};
@@ -872,23 +1172,23 @@ function reschedModal(id){
 }
 function pwModal(){
   openModal('<h2>Account</h2>'+
-    '<form id="emForm" novalidate><h3 style="margin:0 0 4px;font-size:1rem">Recovery email</h3><p class="muted" style="margin:0 0 8px">Used by "Forgot password?" to send you a reset link.</p><label>Email<input id="eMail" type="email" inputmode="email" autocomplete="email" value="'+esc(session.email||'')+'" placeholder="you@example.com"></label><label>Current password<input id="eCur" type="password" autocomplete="current-password"></label><p class="err" id="eErr" role="alert"></p><div class="mfoot"><button class="btn" type="submit">Save email</button></div></form>'+
+    '<form id="emForm" novalidate><h3 style="margin:0 0 4px;font-size:1rem">Recovery email</h3><p class="muted" style="margin:0 0 8px">Used by "Forgot password?" to send you a reset link.</p><label>Email<input id="eMail" type="email" inputmode="email" maxlength="100" data-only="email" autocomplete="email" value="'+esc(session.email||'')+'" placeholder="you@example.com"></label><label>Current password<input id="eCur" type="password" maxlength="100" autocomplete="current-password"></label><p class="err" id="eErr" role="alert"></p><div class="mfoot"><button class="btn" type="submit">Save email</button></div></form>'+
     '<hr style="border:0;border-top:1px solid var(--line,#ebddcd);margin:14px 0">'+
-    '<form id="pwForm" novalidate><h3 style="margin:0 0 8px;font-size:1rem">Change password</h3><label>Current password<input id="pCur" type="password" autocomplete="current-password"></label><label>New password<input id="pNew" type="password" autocomplete="new-password"></label><label>Confirm new password<input id="pCon" type="password" autocomplete="new-password"></label><p class="err" id="pErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Close</button><button class="btn primary" type="submit">Update password</button></div></form>');
+    '<form id="pwForm" novalidate><h3 style="margin:0 0 8px;font-size:1rem">Change password</h3><label>Current password<input id="pCur" type="password" maxlength="100" autocomplete="current-password"></label><label>New password<input id="pNew" type="password" maxlength="100" autocomplete="new-password"></label><p class="muted" style="margin:-4px 0 8px;font-size:.85rem">At least 8 characters, with a letter and a number.</p><label>Confirm new password<input id="pCon" type="password" maxlength="100" autocomplete="new-password"></label><p class="err" id="pErr" role="alert"></p><div class="mfoot"><button type="button" class="btn" data-close>Close</button><button class="btn primary" type="submit">Update password</button></div></form>');
   $('#emForm').onsubmit=function(e){
     e.preventDefault();
     var m=$('#eMail').value.trim();
     if(!validEmail(m)){$('#eErr').textContent='Enter a valid email address.';return;}
     api.post('/auth/email',{email:m,current:$('#eCur').value})
-    .then(function(r){session.email=r.email;$('#eCur').value='';$('#eErr').textContent='';toast('Recovery email saved');})
+    .then(function(r){session.email=r.email;$('#eCur').value='';$('#eErr').textContent='';render();toast('Recovery email saved');})
     .catch(function(ex){$('#eErr').textContent=ex.message;});
   };
   $('#pwForm').onsubmit=function(e){
     e.preventDefault();
-    if($('#pNew').value.length<6){$('#pErr').textContent='Use at least 6 characters.';return;}
+    var bad=pwProblem($('#pNew').value);if(bad){$('#pErr').textContent=bad;return;}
     if($('#pNew').value!==$('#pCon').value){$('#pErr').textContent='The new passwords do not match.';return;}
     api.post('/auth/password',{current:$('#pCur').value,password:$('#pNew').value})
-    .then(function(){closeModal();toast('Password updated');})
+    .then(function(){session.defaultPassword=false;closeModal();render();toast('Password updated');})
     .catch(function(ex){$('#pErr').textContent=ex.message;});
   };
 }
@@ -911,16 +1211,26 @@ document.addEventListener('click',function(e){
     var t=el.dataset.top;
     if(t==='back'){ui.preview=false;ui.mode='app';ui.done=null;render();window.scrollTo(0,0);}
     else if(t==='book'||t==='home'){e.preventDefault();if(fbToken||resetToken){fbToken='';resetToken='';history.replaceState(null,'','/');}if(session&&!ui.preview)return;ui.mode=(t==='home'?'landing':'public');ui.done=null;render();window.scrollTo(0,0);}
+    else if(t==='about'){
+      e.preventDefault();
+      if(fbToken||resetToken){fbToken='';resetToken='';history.replaceState(null,'','/');}
+      ui.scrollTo='about';
+      if(ui.mode==='landing'){scrollToSection();}
+      else{ui.mode='landing';ui.done=null;render();}
+    }
     else if(t==='login'){if(resetToken){resetToken='';history.replaceState(null,'','/');}ui.mode='login';render();window.scrollTo(0,0);}
     else if(t==='forgot'){ui.mode='forgot';render();window.scrollTo(0,0);}
     else if(t==='logout'){run(function(){return api.post('/auth/logout').then(function(){location.reload();});});}
     else if(t==='pw')pwModal();
     return;
   }
-  if(el.dataset.view){ui.view=el.dataset.view;pages={};render();return;}
+  if(el.dataset.view){ui.view=el.dataset.view;pages={};if(isMobile())ui.sideMob=false;render();window.scrollTo(0,0);return;}
   var act=el.dataset.act,id=el.dataset.id;
   if(act==='confirmed'||act==='completed'||act==='no-show'){run(function(){return setStatus(id,act);});}
-  else if(act==='cancelled'){var a=apt(id);askConfirm('Cancel appointment #'+id+'?',a.clientName+' will be removed from '+a.staffName+"'s schedule and the time slot opens up again.",'Cancel appointment',function(){run(function(){return setStatus(id,'cancelled');});});}
+  else if(act==='cancelled'){var a=apt(id);askConfirm('Cancel appointment #'+id+'?',a.clientName+' will be removed from '+a.staffName+"'s schedule and the time slot opens up again."+(a.depositPaid?' '+a.clientName+' already paid the '+peso(a.depositAmount)+' downpayment: they get an email that it will be refunded, and it shows as Refund due here until you send it back by GCash.':''),'Cancel appointment',function(){run(function(){return setStatus(id,'cancelled');});});}
+  else if(act==='deposit')depositModal(id);
+  else if(act==='refund')refundModal(id);
+  else if(act==='undeposit'){askConfirm('Mark the downpayment as not received?','Appointment #'+id+' goes back to waiting for payment and cannot be confirmed until it is paid again.','Mark as not paid',function(){run(function(){return api.patch('/appointments/'+id+'/deposit',{paid:false}).then(function(){return refresh();}).then(function(){toast('Downpayment marked as not received');});});});}
   else if(act==='resched')reschedModal(id);
   else if(act==='walkin')walkinModal();
   else if(act==='clearf'){filt={q:'',date:'',status:'',staff:''};pages.apt=1;viewAppointments();}
@@ -930,13 +1240,15 @@ document.addEventListener('click',function(e){
   else if(act==='svc-del'){askConfirm('Remove '+svc(id).name+'?','It will no longer appear on the booking form. Past appointments keep their record.','Remove service',function(){run(function(){return api.del('/services/'+id).then(function(){return refresh();}).then(function(){toast('Service removed');});});});}
   else if(act==='staff-edit')staffModal(id);
   else if(act==='absent-add')absentModal(id);
+  else if(act==='close-add')shopClosureModal();
+  else if(act==='close-del'){run(function(){return api.del('/closures/'+id).then(function(){return api.get('/closures');}).then(function(c){db.closures=c;return refresh();}).then(function(){toast('The shop is open again on that date');});});}
   else if(act==='absent-del'){run(function(){return api.del('/staff/absences/'+id).then(function(){return refresh();}).then(function(){toast('Absence removed');});});}
   else if(act==='pg-prev'||act==='pg-next'){var key=el.dataset.key;pages[key]=(pages[key]||1)+(act==='pg-next'?1:-1);redrawList(key);}
   else if(act==='fb-filter'){fbf.filter=el.dataset.v;pages.fbm=1;viewFeedback();}
   else if(act==='fb-show'){run(function(){return api.post('/feedback/manage/'+id+'/restore').then(function(){return refresh();}).then(function(){toast('Feedback is back on the website');});});}
   else if(act==='fb-hide'){askConfirm('Remove this feedback from the website?','It disappears from the home page and stops counting in the average rating. The client\'s words are not changed and you can show it again later.','Remove',function(){run(function(){return api.post('/feedback/manage/'+id+'/hide').then(function(){return refresh();}).then(function(){toast('Feedback removed from the website');});});});}
   else if(act==='fb-del'){askConfirm('Delete this feedback for good?','It is gone completely and this cannot be undone.','Delete',function(){run(function(){return api.del('/feedback/manage/'+id).then(function(){return refresh();}).then(function(){toast('Feedback deleted');});});});}
-  else if(act==='an-preset'){an.preset=el.dataset.v;viewAnalytics();}
+  else if(act==='act-clear'){alog.preset='all';alog.from='';alog.to='';alog.actor='';alog.type='';alog.q='';pages.aud=1;viewAudit();}
   else if(act==='sec-enroll')enrollWizard();
   else if(act==='sec-remove')removeBioModal();
   else if(act==='sec-reset'){askConfirm('Reset face and ID?','This person will log in with just their password and can register again.','Reset',function(){run(function(){return api.del('/security/'+id).then(function(){return refresh();}).then(function(){toast('Face and ID reset');});});});}
@@ -962,6 +1274,58 @@ document.addEventListener('keydown',function(e){
   if(e.key==='ArrowRight')lbShow(lb.i+1);else if(e.key==='ArrowLeft')lbShow(lb.i-1);
 });
 
+// Dropdown menus (Show, Download): close them when something else is clicked.
+document.addEventListener('click',function(e){
+  document.querySelectorAll('details.dd[open]').forEach(function(d){
+    if(!d.contains(e.target)||e.target.closest('.ddmenu a'))d.removeAttribute('open');
+  });
+});
+// Ticking a part of the Analytics page
+document.addEventListener('change',function(e){
+  var k=e.target.dataset&&e.target.dataset.sec;
+  if(k)anToggle(k,e.target.checked);
+});
+// Dashboard cards open their page with Enter or Space too
+document.addEventListener('keydown',function(e){
+  if((e.key==='Enter'||e.key===' ')&&e.target.classList&&e.target.classList.contains('dashlink')){e.preventDefault();e.target.click();}
+});
+
+// Security: log out after 30 minutes without any activity (a phone left open, a shared computer).
+var lastActive=Date.now(),IDLE_MS=30*60*1000;
+['click','keydown','touchstart','mousemove','scroll'].forEach(function(ev){document.addEventListener(ev,function(){lastActive=Date.now();},{passive:true});});
+setInterval(function(){
+  if(!session||Date.now()-lastActive<IDLE_MS)return;
+  try{sessionStorage.setItem('ct_idle','1');}catch(e){}
+  api.post('/auth/logout').catch(function(){}).then(function(){location.reload();});
+},30000);
+
+// Phones show every table row as a small card. This gives each cell its column heading as a label (CSS: table.rt).
+function labelTables(){
+  document.querySelectorAll('.tablewrap table').forEach(function(t){
+    if(t.closest('#anBody'))return;   // the small analytics tables already fit
+    var heads=[].map.call(t.querySelectorAll('thead th'),function(h){return h.textContent.trim();});
+    t.classList.add('rt');
+    t.querySelectorAll('tbody tr').forEach(function(tr){
+      [].forEach.call(tr.children,function(td,i){if(heads[i]&&!td.hasAttribute('data-l'))td.setAttribute('data-l',heads[i]);});
+    });
+  });
+}
+new MutationObserver(labelTables).observe(document.getElementById('main'),{childList:true,subtree:true});
+
+// Three-line button (header): show or hide the side menu. On a phone the menu slides in over the page:
+// tap the dark area, the Close button or Esc to hide it again.
+document.addEventListener('click',function(e){
+  var t=e.target.closest?e.target:null;
+  if(!t)return;
+  if(t.closest('#sideBtn')){toggleSide(!sideIsOpen());return;}
+  if(t.closest('[data-side="close"]')){toggleSide(false);}
+});
+document.addEventListener('keydown',function(e){
+  if(e.key==='Escape'&&isMobile()&&ui.sideMob){toggleSide(false);}
+});
+window.addEventListener('resize',function(){if(session&&ui.mode==='app')syncSide();});
+
+try{if(localStorage.getItem('ct_side')==='0')ui.sideDesk=false;}catch(e){}
 /* ---------- Start ---------- */
 function init(){
   var rb=document.querySelector('[data-top="reset"]');if(rb)rb.remove();
@@ -972,7 +1336,7 @@ function init(){
     img.logo=r[0];img.hero=r[1];img.bg=r[2];applyBrand();applyBackground();
     // If the staff member is still logged in (page refresh), go straight back to the dashboard.
     return api.get('/auth/me').then(function(u){session=u;return loadStaffData();}).then(function(){ui.mode='app';ui.view='dashboard';}).catch(function(){session=null;});
-  }).then(function(){if(fbToken)ui.mode='feedback';if(resetToken)ui.mode='reset';render();})
+  }).then(function(){if(!session){try{if(sessionStorage.getItem('ct_idle'))ui.mode='login';}catch(e){}}if(fbToken)ui.mode='feedback';if(resetToken)ui.mode='reset';render();})
   .catch(function(){
     $('#main').innerHTML='<div class="wrap"><div class="card" style="max-width:560px"><h2>We cannot load this page right now</h2><p style="margin-top:8px">Please check your internet connection and refresh the page. If it keeps happening, try again in a few minutes.</p></div></div>';
   });
@@ -1061,7 +1425,14 @@ function viewFeedback(){
 /* ---------- Analytics (admin and staff) ---------- */
 // Sales = completed visits. Customers = different people with a completed visit.
 // Admin sees the whole shop (and can pick one barber). Staff only see their own numbers (the server enforces this).
-var an={preset:'30d',from:'',to:'',staff:'',seq:0};
+var an={preset:'30d',from:'',to:'',staff:'',seq:0,data:null,show:{}};
+// The parts of the page the person can choose to see (and download). Keys match the server (AnalyticsController::SECTIONS).
+var AN_SECTIONS=[['kpi','Summary numbers'],['sales','Sales over time'],['services','Sales by service'],['status','Bookings by status'],['mix','New and returning, cancellations'],['days','Busiest days'],['times','Busiest times'],['barbers','Barbers'],['customers','Top customers']];
+var PERIODS=[['today','Today'],['7d','Last 7 days'],['30d','Last 30 days'],['month','This month'],['lastmonth','Last month'],['90d','Last 90 days'],['year','This year'],['custom','Custom dates']];
+function anSections(){return AN_SECTIONS.filter(function(x){return x[0]!=='barbers'||session.role==='admin';});}
+function anOn(k){return an.show[k]!==false;}
+function anSelected(){return anSections().filter(function(x){return anOn(x[0]);}).map(function(x){return x[0];});}
+function anShowLabel(){var all=anSections(),sel=anSelected();if(sel.length===all.length)return 'Everything';if(sel.length===1)return all.filter(function(x){return x[0]===sel[0];})[0][1];return sel.length+' of '+all.length+' sections';}
 function anRange(p){
   var t=todayISO(),d=parseD(t);
   if(p==='today')return [t,t];
@@ -1084,30 +1455,54 @@ function anDelta(v,prev){
   return '<span class="delta"'+tip+'>No change vs previous</span>';
 }
 function viewAnalytics(){
-  var admin=session.role==='admin';
-  var presets=[['today','Today'],['7d','7 days'],['30d','30 days'],['month','This month'],['lastmonth','Last month'],['90d','90 days'],['year','This year'],['custom','Custom']];
-  var r=an.preset==='custom'?[an.from,an.to]:anRange(an.preset);an.from=r[0];an.to=r[1];
-  $('#content').innerHTML='<div class="head"><div><h1>Analytics</h1><p class="muted">'+(admin?'Sales and customers for the whole shop.':'Your own sales and customers.')+'</p></div><a class="btn" id="anCsv" href="#">Download sales (CSV)</a></div>'+
-  '<div class="card anbar"><div class="anchips" role="group" aria-label="Period">'+presets.map(function(p){return '<button type="button" class="anchip'+(an.preset===p[0]?' on':'')+'" data-act="an-preset" data-v="'+p[0]+'">'+p[1]+'</button>';}).join('')+'</div>'+
-  '<div class="anrange"><label>From<input type="date" id="anFrom" value="'+an.from+'"></label><label>To<input type="date" id="anTo" value="'+an.to+'"></label>'+(admin?'<label>Barber<select id="anStaff"><option value="">All barbers</option>'+db.staff.map(function(s){return '<option value="'+s.id+'"'+(String(an.staff)===String(s.id)?' selected':'')+'>'+esc(s.name)+'</option>';}).join('')+'</select></label>':'')+'</div></div>'+
+  var admin=session.role==='admin',custom=an.preset==='custom';
+  var r=custom?[an.from,an.to]:anRange(an.preset);an.from=r[0];an.to=r[1];
+  var sel=anSelected().length,allOn=sel===anSections().length;
+  $('#content').innerHTML='<div class="head"><div><h1>Analytics</h1><p class="muted">'+(admin?'Sales and customers for the whole shop.':'Sales and customers for the shop.')+'</p></div>'+
+  '<details class="dd" id="anDl"><summary class="btn primary">Download</summary><div class="ddmenu right"><a id="anDlSel" href="#">Only what I chose to show (CSV)</a><a id="anDlAll" href="#">Every sale, one row each (CSV)</a></div></details></div>'+
+  '<div class="card anbar"><div class="anrange">'+
+    '<label>Period<select id="anPeriod">'+PERIODS.map(function(p){return '<option value="'+p[0]+'"'+(an.preset===p[0]?' selected':'')+'>'+p[1]+'</option>';}).join('')+'</select></label>'+
+    (custom?'<label>From<input type="date" id="anFrom" value="'+an.from+'"></label><label>To<input type="date" id="anTo" value="'+an.to+'"></label>':'')+
+    (admin?'<label>Barber<select id="anStaff"><option value="">All barbers</option>'+db.staff.map(function(s){return '<option value="'+s.id+'"'+(String(an.staff)===String(s.id)?' selected':'')+'>'+esc(s.name)+'</option>';}).join('')+'</select></label>':'')+
+    '<div class="fld"><span class="flabel">Show</span><details class="dd" id="anShow"><summary class="dd-sum" id="anShowLbl">'+esc(anShowLabel())+'</summary><div class="ddmenu">'+
+      '<label class="ddopt"><input type="checkbox" data-sec="*"'+(allOn?' checked':'')+'><b>Everything</b></label>'+
+      anSections().map(function(x){return '<label class="ddopt"><input type="checkbox" data-sec="'+x[0]+'"'+(anOn(x[0])?' checked':'')+'>'+esc(x[1])+'</label>';}).join('')+
+    '</div></details></div>'+
+  '</div></div>'+
   '<div id="anBody"><p class="hint">Loading...</p></div>';
-  var change=function(){
-    an.preset='custom';an.from=$('#anFrom').value;an.to=$('#anTo').value;
-    document.querySelectorAll('.anchip').forEach(function(b){b.classList.toggle('on',b.dataset.v==='custom');});
-    if(an.from&&an.to)loadAnalytics();
-  };
-  $('#anFrom').onchange=change;$('#anTo').onchange=change;
+  $('#anPeriod').onchange=function(){an.preset=this.value;viewAnalytics();};
+  if(custom){
+    var change=function(){an.from=$('#anFrom').value;an.to=$('#anTo').value;if(an.from&&an.to)loadAnalytics();};
+    $('#anFrom').onchange=change;$('#anTo').onchange=change;
+  }
   if(admin)$('#anStaff').onchange=function(){an.staff=this.value;loadAnalytics();};
   loadAnalytics();
+}
+// Tick or untick a part of the page. Nothing is fetched again, the numbers are already here.
+function anToggle(k,checked){
+  var all=anSections().map(function(x){return x[0];});
+  if(k==='*'){all.forEach(function(x){an.show[x]=true;});}
+  else{an.show[k]=checked;if(!anSelected().length)an.show[k]=true;}   // at least one part must stay on
+  document.querySelectorAll('[data-sec]').forEach(function(cb){cb.checked=cb.dataset.sec==='*'?anSelected().length===all.length:anOn(cb.dataset.sec);});
+  var lbl=$('#anShowLbl');if(lbl)lbl.textContent=anShowLabel();
+  anLinks();
+  if(an.data&&$('#anBody'))$('#anBody').innerHTML=anHtml(an.data);
+}
+// The two download links follow the filters: the first only has the parts that are ticked.
+function anLinks(){
+  var q='from='+an.from+'&to='+an.to+(session.role==='admin'&&an.staff?'&staff='+an.staff:'');
+  var sel=$('#anDlSel'),all=$('#anDlAll');
+  if(sel)sel.href='/api/analytics/export?'+q+'&sections='+anSelected().join(',');
+  if(all)all.href='/api/analytics/export?'+q;
 }
 function loadAnalytics(){
   var body=$('#anBody'),seq=++an.seq;
   var q='from='+an.from+'&to='+an.to+(session.role==='admin'&&an.staff?'&staff='+an.staff:'');
-  $('#anCsv').href='/api/analytics/export?'+q;
+  anLinks();
   body.classList.add('loading');
   api.get('/analytics?'+q).then(function(d){
     if(seq!==an.seq||ui.view!=='analytics')return;
-    body.classList.remove('loading');body.innerHTML=anHtml(d);
+    an.data=d;body.classList.remove('loading');body.innerHTML=anHtml(d);
   }).catch(function(ex){
     if(seq!==an.seq)return;
     body.classList.remove('loading');body.innerHTML='<div class="card"><p class="err" role="alert">'+esc(ex.message||'Could not load the analytics.')+'</p></div>';
@@ -1146,7 +1541,7 @@ function anHeat(heat){
   var hl=function(h){var ap=h>=12?'p':'a';return (h%12||12)+ap;};
   var cols='';for(var h=min;h<=max;h++)cols+='<span class="hh">'+hl(h)+'</span>';
   var rows=days.map(function(dn,d){
-    var cells='';for(var h=min;h<=max;h++){var v=heat[d][h];cells+='<span class="hc" style="--o:'+(v?(.15+.85*v/best).toFixed(2):0)+'" title="'+long[d]+' '+hl(h)+': '+v+' booking'+(v===1?'':'s')+'">'+(v||'')+'</span>';}
+    var cells='';for(var h=min;h<=max;h++){var v=heat[d][h];var o=v?.15+.85*v/best:0;cells+='<span class="hc'+(o>.55?' hi':'')+'" style="--o:'+o.toFixed(2)+'" title="'+long[d]+' '+hl(h)+': '+v+' booking'+(v===1?'':'s')+'">'+(v||'')+'</span>';}
     return '<span class="hd">'+dn+'</span>'+cells;
   }).join('');
   var busiestDay=dayTot.indexOf(Math.max.apply(null,dayTot));
@@ -1165,25 +1560,39 @@ function anHtml(d){
   var barbers=(d.scope.admin&&d.byBarber.length)?'<div class="card"><h2>Barbers</h2><div class="tablewrap"><table><thead><tr><th>Barber</th><th class="ar">Visits</th><th class="ar">Customers</th><th class="ar">Average sale</th><th class="ar">Sales</th></tr></thead><tbody>'+d.byBarber.map(function(b){return '<tr><td><strong>'+esc(b.name)+'</strong></td><td class="ar">'+b.visits+'</td><td class="ar">'+b.customers+'</td><td class="ar">'+pesoD(b.average)+'</td><td class="ar"><strong>'+pesoD(b.sales)+'</strong></td></tr>';}).join('')+'</tbody></table></div></div>':'';
   var top=d.topCustomers.length?'<div class="card"><h2>Top customers</h2><div class="tablewrap"><table><thead><tr><th>Customer</th><th class="ar">Visits</th><th class="ar">Spent</th></tr></thead><tbody>'+d.topCustomers.map(function(t){return '<tr><td><strong>'+esc(t.name)+'</strong></td><td class="ar">'+t.visits+'</td><td class="ar"><strong>'+pesoD(t.spent)+'</strong></td></tr>';}).join('')+'</tbody></table></div></div>':'';
   var best=d.bestDay?'Best day: <strong>'+esc(d.bestDay.label)+'</strong>, '+pesoD(d.bestDay.sales)+' from '+d.bestDay.visits+' visit'+(d.bestDay.visits===1?'':'s')+'.':'';
-  return '<p class="muted anctx">'+esc(fmtDate(d.range.from))+(d.range.from===d.range.to?'':' to '+esc(fmtDate(d.range.to)))+' &middot; '+d.range.days+' day'+(d.range.days===1?'':'s')+' &middot; '+esc(d.scope.name)+'</p>'+empty+
-  '<div class="ankpis">'+
+  var S={};
+  S.kpi='<div class="ankpis">'+
     kp('Total sales',pesoD(k.sales),anDelta(c.sales,prevTxt(pv.sales)))+
     kp('Completed visits',k.visits,anDelta(c.visits,String(pv.visits)))+
     kp('Customers served',k.customers,anDelta(c.customers,String(pv.customers)))+
     kp('Average sale per visit',pesoD(k.averageSale))+
     kp('Average spend per customer',pesoD(k.spendPerCustomer),'<span class="delta">'+k.visitsPerCustomer+' visits each on average</span>')+
     kp('Customers per day',k.customersPerDay,'<span class="delta">average over '+d.range.days+' day'+(d.range.days===1?'':'s')+'</span>')+
-  '</div>'+
-  '<div class="anmini">'+
+  '</div>';
+  S.mix='<div class="anmini">'+
     '<div class="card"><h2>New and returning</h2><div class="stack" role="img" aria-label="'+k.newCustomers+' new, '+k.returningCustomers+' returning customers"><i style="width:'+newPct+'%;background:var(--blue)"></i><i style="flex:1;background:var(--sand)"></i></div><p><strong>'+k.newCustomers+'</strong> new &middot; <strong>'+k.returningCustomers+'</strong> returning</p></div>'+
     '<div class="card"><h2>Cancellations and no-shows</h2><p class="anbig '+(k.lostRate>=20?'bad':'')+'">'+k.lostRate+'%</p><p class="muted">'+d.status.cancelled+' cancelled, '+d.status['no-show']+' no-show</p></div>'+
     '<div class="card"><h2>How they booked</h2><div class="stack" role="img" aria-label="'+d.source.online+' online, '+d.source.walkIn+' walk-in"><i style="width:'+onPct+'%;background:var(--green)"></i><i style="flex:1;background:var(--amber)"></i></div><p><strong>'+d.source.online+'</strong> online &middot; <strong>'+d.source.walkIn+'</strong> walk-in</p></div>'+
-  '</div>'+
-  '<div class="card"><div class="sechead"><h2>Sales per '+groupName+'</h2><span class="muted">'+best+'</span></div>'+anBars(d.series,groupName)+'</div>'+
-  '<div class="two"><div class="card"><h2>Sales by service</h2>'+svc+'</div><div class="card"><h2>Bookings by status</h2>'+anDonut(d.status)+'</div></div>'+
-  '<div class="card"><h2>Busiest times</h2><p class="muted" style="margin:2px 0 12px">Number of bookings (not cancelled or no-show) for each day and hour.</p>'+anHeat(d.heat)+'</div>'+
-  (barbers||top?'<div class="two">'+barbers+top+'</div>':'')+
-  '<p class="muted" style="margin-top:12px">How it is counted: <strong>sales</strong> are the price of each visit marked Completed (the price is saved at that moment, so later price changes do not change past sales). <strong>Customers</strong> are different people with at least one completed visit.</p>';
+  '</div>';
+  S.sales='<div class="card"><div class="sechead"><h2>Sales per '+groupName+'</h2><span class="muted">'+best+'</span></div>'+anBars(d.series,groupName)+'</div>';
+  S.services='<div class="card"><h2>Sales by service</h2>'+svc+'</div>';
+  S.status='<div class="card"><h2>Bookings by status</h2>'+anDonut(d.status)+'</div>';
+  S.days=anDays(d.byDay||[]);
+  S.times='<div class="card"><h2>Busiest times</h2><p class="muted" style="margin:2px 0 12px">Number of bookings (not cancelled or no-show) for each day and hour.</p>'+anHeat(d.heat)+'</div>';
+  S.barbers=barbers;S.customers=top;
+  var on=function(key){return anOn(key)&&S[key]?S[key]:'';};
+  var pair=function(x,y){var l=[x,y].filter(Boolean);return l.length===2?'<div class="two">'+l.join('')+'</div>':l.join('');};
+  return '<p class="muted anctx">'+esc(fmtDate(d.range.from))+(d.range.from===d.range.to?'':' to '+esc(fmtDate(d.range.to)))+' &middot; '+d.range.days+' day'+(d.range.days===1?'':'s')+' &middot; '+esc(d.scope.name)+'</p>'+empty+
+    on('kpi')+on('mix')+on('sales')+pair(on('services'),on('status'))+on('days')+on('times')+pair(on('barbers'),on('customers'))+
+    '<p class="muted" style="margin-top:12px">How it is counted: <strong>sales</strong> are the price of each visit marked Completed (the price is saved at that moment, so later price changes do not change past sales). <strong>Customers</strong> are different people with at least one completed visit.</p>';
+}
+// Most visited days: one bar per day of the week.
+function anDays(rows){
+  var max=Math.max.apply(null,rows.map(function(r){return r.bookings;}).concat([0]));
+  if(!max)return '<div class="card"><h2>Busiest days</h2><p class="empty">No bookings in this period.</p></div>';
+  var top=rows.reduce(function(a,b){return b.bookings>a.bookings?b:a;});
+  return '<div class="card"><div class="sechead"><h2>Busiest days</h2><span class="muted">Most visited: <strong>'+top.day+'</strong>, '+top.bookings+' booking'+(top.bookings===1?'':'s')+'</span></div><p class="muted" style="margin:2px 0 6px">Bookings for each day of the week (not cancelled or no-show), and the sales of completed visits.</p>'+
+    rows.map(function(r){return '<div class="hbar"><span class="hl">'+r.day+'</span><div class="ht"><div class="hf" style="width:'+(r.bookings?Math.max(2,r.bookings/max*100):0).toFixed(1)+'%"></div></div><span class="hv"><b>'+r.bookings+' booking'+(r.bookings===1?'':'s')+'</b> <span class="muted">'+pesoD(r.sales)+'</span></span></div>';}).join('')+'</div>';
 }
 
 /* ---------- Face and ID (camera + face-api.js) ---------- */

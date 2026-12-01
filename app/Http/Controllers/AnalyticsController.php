@@ -74,6 +74,12 @@ class AnalyticsController extends Controller
         if ($err) {
             return response()->json(['error' => $err], 422);
         }
+        return response()->json($this->compute($from, $to, $staffId));
+    }
+
+    // Every number the Analytics page and the dashboard show, for one period (and optionally one barber).
+    private function compute(string $from, string $to, ?int $staffId): array
+    {
         $start = Carbon::parse($from);
         $end = Carbon::parse($to);
         $days = $start->diffInDays($end) + 1;
@@ -164,8 +170,24 @@ class AnalyticsController extends Controller
         $best = $done->groupBy('appt_date')->map(fn ($g, $d) => ['date' => $d, 'sales' => round($g->sum(fn ($a) => (float) $a->price), 2), 'visits' => $g->count()])->sortByDesc('sales')->first();
         $bestDay = $best ? ['label' => Carbon::parse($best['date'])->format('D, M j'), 'sales' => $best['sales'], 'visits' => $best['visits']] : null;
 
+        // Most visited days: bookings (not cancelled / no-show) per weekday, and the sales of completed visits
+        $dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+        $byDay = [];
+        foreach ($dayNames as $i => $dn) {
+            $byDay[$i] = ['day' => $dn, 'bookings' => array_sum($heat[$i]), 'visits' => 0, 'sales' => 0.0];
+        }
+        foreach ($done as $a) {
+            $wd = Carbon::parse($a->appt_date)->dayOfWeekIso - 1;
+            $byDay[$wd]['visits']++;
+            $byDay[$wd]['sales'] += (float) $a->price;
+        }
+        $byDay = array_map(function ($row) {
+            $row['sales'] = round($row['sales'], 2);
+            return $row;
+        }, $byDay);
+
         $scopeName = $staffId === null ? 'All barbers' : ($staffId > 0 ? ($staffNames[$staffId] ?? 'Barber') : 'No barber profile');
-        return response()->json([
+        return [
             'range' => ['from' => $from, 'to' => $to, 'days' => $days, 'group' => $group],
             'scope' => ['staffId' => $staffId, 'name' => $scopeName, 'admin' => Auth::user()->isAdmin()],
             'kpi' => [
@@ -193,16 +215,26 @@ class AnalyticsController extends Controller
             'status' => $status,
             'source' => ['online' => $rows->where('source', 'online')->count(), 'walkIn' => $rows->where('source', 'walk-in')->count()],
             'heat' => $heat,
+            'byDay' => array_values($byDay),
             'bestDay' => $bestDay,
-        ]);
+        ];
     }
 
-    // CSV of every sale (completed visit) in the period. Opens in Excel.
+    // The parts of the Analytics page that can be shown and downloaded one by one.
+    private const SECTIONS = ['kpi', 'sales', 'services', 'status', 'mix', 'days', 'times', 'barbers', 'customers'];
+
+    // CSV download.
+    //   ?sections=days,kpi   only those parts of the Analytics page (what the person chose to see)
+    //   (no sections)        every sale (completed visit) in the period, one row each
+    // Opens in Excel.
     public function export(Request $request)
     {
         [$from, $to, $staffId, $err] = $this->params($request);
         if ($err) {
             return response()->json(['error' => $err], 422);
+        }
+        if ($request->filled('sections')) {
+            return $this->exportSections($request, $from, $to, $staffId);
         }
         $rows = Appointment::query()
             ->whereBetween('appt_date', [$from, $to])->where('status', 'completed')
@@ -226,5 +258,110 @@ class AnalyticsController extends Controller
             fputcsv($out, ['TOTAL', '', '', '', '', $rows->count() . ' visits', number_format($total, 2, '.', '')]);
             fclose($out);
         }, 'sales_' . $from . '_to_' . $to . '.csv', ['Content-Type' => 'text/csv; charset=UTF-8']);
+    }
+
+    // One CSV with only the chosen sections, each with its own title and column headings.
+    private function exportSections(Request $request, string $from, string $to, ?int $staffId)
+    {
+        $want = array_values(array_intersect(self::SECTIONS, array_map('trim', explode(',', (string) $request->query('sections')))));
+        if (!Auth::user()->isAdmin()) {
+            $want = array_values(array_diff($want, ['barbers']));   // barber figures are for the admin only
+        }
+        if (!$want) {
+            return response()->json(['error' => 'Choose at least one section to download.'], 422);
+        }
+
+        $d = $this->compute($from, $to, $staffId);
+        $k = $d['kpi'];
+        $c = $d['change'];
+        $chg = fn ($v) => $v === null ? 'new' : ($v > 0 ? '+' . $v . '%' : $v . '%');
+        $n = fn ($v) => number_format((float) $v, 2, '.', '');
+        $safe = fn ($v) => (is_string($v) && $v !== '' && strpbrk($v[0], '=+-@')) ? "'" . $v : $v;
+
+        $sections = [];
+        foreach ($want as $key) {
+            switch ($key) {
+                case 'kpi':
+                    $sections[] = ['Summary numbers', ['Measure', 'Value', 'Change vs previous period'], [
+                        ['Total sales (PHP)', $n($k['sales']), $chg($c['sales'])],
+                        ['Completed visits', $k['visits'], $chg($c['visits'])],
+                        ['Customers served', $k['customers'], $chg($c['customers'])],
+                        ['Average sale per visit (PHP)', $n($k['averageSale']), ''],
+                        ['Average spend per customer (PHP)', $n($k['spendPerCustomer']), ''],
+                        ['Visits per customer', $k['visitsPerCustomer'], ''],
+                        ['Customers per day', $k['customersPerDay'], ''],
+                    ]];
+                    break;
+                case 'sales':
+                    $sections[] = ['Sales per ' . $d['range']['group'], ['Period', 'Sales (PHP)', 'Visits'],
+                        array_map(fn ($r) => [$r['label'], $n($r['sales']), $r['visits']], $d['series'])];
+                    break;
+                case 'services':
+                    $sections[] = ['Sales by service', ['Service', 'Visits', 'Sales (PHP)'],
+                        $d['byService']->map(fn ($r) => [$safe($r['name']), $r['visits'], $n($r['sales'])])->all()];
+                    break;
+                case 'status':
+                    $sections[] = ['Bookings by status', ['Status', 'Bookings'],
+                        array_map(fn ($s, $v) => [ucfirst($s), $v], array_keys($d['status']), array_values($d['status']))];
+                    break;
+                case 'mix':
+                    $sections[] = ['New and returning, cancellations, how they booked', ['Measure', 'Value'], [
+                        ['New customers', $k['newCustomers']],
+                        ['Returning customers', $k['returningCustomers']],
+                        ['Cancelled bookings', $d['status']['cancelled']],
+                        ['No-shows', $d['status']['no-show']],
+                        ['Cancellation and no-show rate (%)', $k['lostRate']],
+                        ['Booked online', $d['source']['online']],
+                        ['Booked as walk-in', $d['source']['walkIn']],
+                    ]];
+                    break;
+                case 'days':
+                    $sections[] = ['Busiest days', ['Day', 'Bookings', 'Completed visits', 'Sales (PHP)'],
+                        array_map(fn ($r) => [$r['day'], $r['bookings'], $r['visits'], $n($r['sales'])], $d['byDay'])];
+                    break;
+                case 'times':
+                    $hours = [];
+                    foreach ($d['heat'] as $row) {
+                        foreach ($row as $h => $v) {
+                            if ($v > 0) {
+                                $hours[$h] = true;
+                            }
+                        }
+                    }
+                    $hours = array_keys($hours);
+                    sort($hours);
+                    $label = fn ($h) => sprintf('%02d:00', $h);
+                    $days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+                    $sections[] = ['Busiest times (bookings per day and hour)', array_merge(['Day'], array_map($label, $hours)),
+                        array_map(fn ($i) => array_merge([$days[$i]], array_map(fn ($h) => $d['heat'][$i][$h], $hours)), range(0, 6))];
+                    break;
+                case 'barbers':
+                    $sections[] = ['Barbers', ['Barber', 'Visits', 'Customers', 'Average sale (PHP)', 'Sales (PHP)'],
+                        $d['byBarber']->map(fn ($r) => [$safe($r['name']), $r['visits'], $r['customers'], $n($r['average']), $n($r['sales'])])->all()];
+                    break;
+                case 'customers':
+                    $sections[] = ['Top customers', ['Customer', 'Visits', 'Spent (PHP)'],
+                        $d['topCustomers']->map(fn ($r) => [$safe($r['name']), $r['visits'], $n($r['spent'])])->all()];
+                    break;
+            }
+        }
+
+        $name = 'analytics_' . (count($want) === 1 ? $want[0] . '_' : '') . $from . '_to_' . $to . '.csv';
+        return response()->streamDownload(function () use ($sections, $from, $to, $d) {
+            $out = fopen('php://output', 'w');
+            fwrite($out, "\xEF\xBB\xBF");
+            fputcsv($out, [config('clipshop.name') . ' analytics']);
+            fputcsv($out, ['Period', $from . ' to ' . $to]);
+            fputcsv($out, ['Barber', $d['scope']['name']]);
+            foreach ($sections as [$title, $head, $rows]) {
+                fputcsv($out, []);
+                fputcsv($out, [$title]);
+                fputcsv($out, $head);
+                foreach ($rows as $r) {
+                    fputcsv($out, $r);
+                }
+            }
+            fclose($out);
+        }, $name, ['Content-Type' => 'text/csv; charset=UTF-8']);
     }
 }

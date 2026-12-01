@@ -20,6 +20,33 @@
           </table>
           @endif
 
+          @if (!empty($d['payment']))
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:18px;background:#E9F3FB;border:1px solid #BCD8EE;border-radius:14px;">
+            <tr><td style="padding:16px 18px;">
+              <p style="margin:0 0 6px;font-size:15px;font-weight:bold;color:#0B4F8A;">Pay your downpayment by GCash</p>
+              <p style="margin:0 0 4px;font-size:14px;">Amount: <strong>PHP {{ $d['payment']['amount'] }}</strong></p>
+              <p style="margin:0 0 4px;font-size:14px;">GCash number: <strong>{{ $d['payment']['number'] }}</strong></p>
+              @if (!empty($d['payment']['name']))
+              <p style="margin:0 0 4px;font-size:14px;">Account name: <strong>{{ $d['payment']['name'] }}</strong></p>
+              @endif
+              @if (!empty($d['payment']['qr']))
+              <p style="margin:12px 0 4px;text-align:center;"><img src="{{ $message->embed($d['payment']['qr']) }}" alt="GCash QR code" width="200" style="max-width:100%;height:auto;border-radius:8px;border:1px solid #BCD8EE;background:#FFFFFF;"></p>
+              <p style="margin:0;font-size:12px;text-align:center;color:#725F52;">Scan with GCash</p>
+              @endif
+              <p style="margin:12px 0 0;font-size:13px;color:#3A2A20;line-height:1.5;">After you pay, the shop checks the payment and confirms your slot. Keep your GCash reference number. Your booking is not confirmed until the downpayment is received. Put reference <strong>{{ $d['details']['Reference'] ?? '' }}</strong> in the GCash message if you can.</p>
+            </td></tr>
+          </table>
+          @endif
+
+          @if (!empty($d['notice']))
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:18px;background:#EAF6EE;border:1px solid #BFE0CB;border-radius:14px;">
+            <tr><td style="padding:16px 18px;">
+              <p style="margin:0 0 6px;font-size:15px;font-weight:bold;color:#1E6B3A;">{{ $d['notice']['title'] }}</p>
+              <p style="margin:0;font-size:14px;color:#3A2A20;line-height:1.5;">{{ $d['notice']['text'] }}</p>
+            </td></tr>
+          </table>
+          @endif
+
           @if (!empty($d['button']))
           <p style="margin:22px 0 0;">
             <a href="{{ $d['button']['url'] }}" style="display:inline-block;background:#B8431A;color:#FFFFFF;text-decoration:none;padding:14px 26px;border-radius:999px;font-weight:bold;font-size:15px;">{{ $d['button']['label'] }}</a>
@@ -32,7 +59,11 @@
         </td></tr>
         <tr><td style="padding:16px 24px;background:#F6ECE0;font-size:13px;color:#725F52;line-height:1.5;">
           {{ $d['shop'] }}<br>{{ $d['address'] }}<br>{{ $d['phone'] }}<br>
+          @if (!empty($d['payment']))
+          The remaining balance is paid at the shop.
+          @elseif (empty($d['notice']))
           You pay in cash at the shop.
+          @endif
         </td></tr>
       </table>
     </td></tr>

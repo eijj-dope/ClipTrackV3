@@ -13,7 +13,7 @@ use Illuminate\Support\Str;
 /**
  * Sends the texts and emails for booking events and remembers what happened.
  *
- *   Notifier::send($appointment, 'received');   events: received, confirmed, cancelled, rescheduled, reminder, feedback
+ *   Notifier::send($appointment, 'received');   events: received, confirmed, cancelled, rescheduled, reminder, feedback, refunded
  *
  * It never throws an error: if a text or email fails, the booking still works and the failure is
  * written to the notification log (admin: Messages page).
@@ -30,7 +30,7 @@ class Notifier
             }
             $msg = self::compose($a, $event);
 
-            if (config('clipshop.notify.sms') && !empty($client->contact) && self::smsAllowed($event)) {
+            if (config('clipshop.notify.sms') && !empty($client->contact)) {
                 self::deliverSms($client->contact, $msg['sms'], $event, $a->id);
             }
             if (config('clipshop.notify.email') && !empty($client->email)) {
@@ -39,16 +39,6 @@ class Notifier
         } catch (\Throwable $e) {
             report($e);
         }
-    }
-
-    // SMS_EVENTS in .env: "all" or a list like confirmed,reminder,feedback
-    private static function smsAllowed(string $event): bool
-    {
-        $list = strtolower(trim((string) config('clipshop.sms.events', 'all')));
-        if ($list === '' || $list === 'all') {
-            return true;
-        }
-        return in_array($event, array_map('trim', explode(',', $list)), true);
     }
 
     // Used by the admin "Send a test" form. Returns ['status' => ..., 'error' => ...]
@@ -116,6 +106,12 @@ class Notifier
                 $intro = 'Hi ' . $first . ', your appointment was cancelled. You are welcome to book another time anytime.';
                 $sms = $shop . ': Your ' . $service . ' appointment on ' . $date . ' at ' . $time . ' was cancelled. Book again anytime. Ref ' . $ref;
                 break;
+            case 'refunded':
+                $subject = 'Your downpayment was refunded';
+                $headline = 'Refund sent';
+                $intro = 'Hi ' . $first . ', we sent your downpayment back to your GCash. We are sorry about the cancelled appointment.';
+                $sms = $shop . ': We refunded your PHP ' . number_format((float) $a->deposit_amount, 0) . ' downpayment to your GCash (ref ' . $a->deposit_refund_ref . '). Sorry for the cancellation. Ref ' . $ref;
+                break;
             case 'rescheduled':
                 $subject = 'Your appointment time changed';
                 $headline = 'New time for your appointment';
@@ -144,18 +140,59 @@ class Notifier
                 $sms = $shop . ': Hi ' . $first . ', we got your request for ' . $service . ' on ' . $date . ' at ' . $time . '. We will confirm soon. Ref ' . $ref;
         }
 
+        // Cancelled after the client paid: promise the refund. Refunded: confirm it.
+        $notice = null;
+        $paidTxt = 'PHP ' . number_format((float) $a->deposit_amount, 2);
+        if ($event === 'cancelled' && $a->deposit_paid_at !== null && $a->deposit_refunded_at === null) {
+            $intro = 'Hi ' . $first . ', we are sorry: your appointment was cancelled by the shop. You already paid the downpayment, and we will refund it in full.';
+            $sms = $shop . ': Sorry, your ' . $service . ' appointment on ' . $date . ' at ' . $time . ' was cancelled. We will refund your PHP ' . number_format((float) $a->deposit_amount, 0) . ' downpayment to your GCash. Ref ' . $ref;
+            $notice = ['title' => 'Your downpayment will be refunded', 'text' => 'We will send your ' . $paidTxt . ' downpayment back to the GCash account that paid. You will get another email as soon as it is sent. You do not need to do anything.'];
+        } elseif ($event === 'refunded') {
+            $notice = ['title' => 'Refund sent by GCash', 'text' => $paidTxt . ' was sent back to your GCash. GCash reference of the refund: ' . $a->deposit_refund_ref . '. It should show in your GCash right away.'];
+        }
+
+        // Unpaid online booking: tell the client how to pay the GCash downpayment (email shows number + QR).
+        $payment = null;
+        if (in_array($event, ['received', 'rescheduled'], true) && Deposit::isUnpaid($a) && ($pay = Deposit::instructions())) {
+            $amt = 'PHP ' . number_format((float) $a->deposit_amount, 0);
+            $payment = [
+                'amount' => number_format((float) $a->deposit_amount, 2),
+                'number' => $pay['number'],
+                'name' => $pay['name'],
+                'qr' => Deposit::qrPath(),
+            ];
+            if ($event === 'received') {
+                $intro = 'Thanks, ' . $first . '! We have your request. To hold your slot, please send the ' . $amt . ' downpayment by GCash. We confirm your booking as soon as we receive it.';
+                $sms = $shop . ': Hi ' . $first . ', pay the ' . $amt . ' downpayment via GCash ' . $pay['number'] . ' to confirm your ' . $date . ' ' . $time . ' booking. Ref ' . $ref;
+            }
+        }
+
+        $details = [
+            'Service' => $service,
+            'Barber' => $barber,
+            'Date' => $date,
+            'Time' => $time,
+            'Reference' => $ref,
+        ];
+        if ($payment) {
+            $details['Downpayment due'] = 'PHP ' . $payment['amount'];
+        } elseif ($event === 'refunded') {
+            $details['Downpayment refunded'] = $paidTxt;
+            $details['Refund reference'] = (string) $a->deposit_refund_ref;
+        } elseif ($notice) {
+            $details['Downpayment'] = $paidTxt . ' (refund coming)';
+        } elseif ($a->deposit_paid_at !== null) {
+            $details['Downpayment'] = 'Received';
+        }
+
         return [
             'subject' => $subject . ' | ' . $shop,
             'headline' => $headline,
             'intro' => $intro,
             'sms' => $sms,
-            'details' => [
-                'Service' => $service,
-                'Barber' => $barber,
-                'Date' => $date,
-                'Time' => $time,
-                'Reference' => $ref,
-            ],
+            'details' => $details,
+            'payment' => $payment,
+            'notice' => $notice,
             'button' => $button ?? null,
         ] + self::shopInfo();
     }
